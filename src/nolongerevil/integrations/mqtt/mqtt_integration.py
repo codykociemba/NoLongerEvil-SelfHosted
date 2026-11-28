@@ -37,6 +37,7 @@ from urllib.parse import urlparse
 
 import aiomqtt
 
+from nolongerevil.config import settings
 from nolongerevil.integrations.base_integration import BaseIntegration
 from nolongerevil.integrations.mqtt.consts import (
     ALL_TEMPERATURE_TOPIC_SUFFIXES,
@@ -70,6 +71,7 @@ from nolongerevil.utils.fan_timer import record_server_fan_timer
 if TYPE_CHECKING:
     from nolongerevil.services.device_state_service import DeviceStateService
     from nolongerevil.services.subscription_manager import SubscriptionManager
+    from nolongerevil.services.weather_service import WeatherService
 
 logger = get_logger(__name__)
 
@@ -83,6 +85,7 @@ class MqttIntegration(BaseIntegration):
         state_service: "DeviceStateService",
         subscription_manager: "SubscriptionManager | None" = None,
         availability_checker: Callable[[str], bool] | None = None,
+        weather_service: "WeatherService | None" = None,
     ) -> None:
         """Initialize the MQTT integration.
 
@@ -93,11 +96,15 @@ class MqttIntegration(BaseIntegration):
             availability_checker: Returns whether a device is currently connected.
                 Used when (re)publishing availability after an MQTT (re)connect so a
                 device that has stopped checking in is not reported as online.
+            weather_service: Source of the outdoor temperature sensor, published
+                on its own cadence rather than on device updates.
         """
         super().__init__(config)
         self._state_service = state_service
         self._subscription_manager = subscription_manager
         self._availability_checker = availability_checker
+        self._weather_service = weather_service
+        self._weather_task: asyncio.Task[None] | None = None
         self._client: aiomqtt.Client | None = None
         self._active_client: aiomqtt.Client | None = None
         self._listener_task: asyncio.Task[None] | None = None
@@ -117,6 +124,8 @@ class MqttIntegration(BaseIntegration):
         """Initialize the MQTT connection."""
         try:
             await self._connect()
+            if self._ha_discovery and self._weather_service:
+                self._weather_task = asyncio.create_task(self._run_outdoor_temperature_loop())
             logger.info(f"MQTT integration initialized for {self._broker_url}")
         except Exception as e:
             logger.error(f"Failed to initialize MQTT integration: {e}")
@@ -125,6 +134,12 @@ class MqttIntegration(BaseIntegration):
     async def shutdown(self) -> None:
         """Shutdown the MQTT connection."""
         self._connected = False
+
+        if self._weather_task:
+            self._weather_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._weather_task
+            self._weather_task = None
 
         if self._listener_task:
             self._listener_task.cancel()
@@ -177,6 +192,9 @@ class MqttIntegration(BaseIntegration):
                         await self._publish_all_discoveries(client)
 
                     await self._publish_initial_state(client)
+
+                    if self._ha_discovery:
+                        await self._publish_outdoor_temperature(client)
 
                     # Listen for messages
                     async for message in client.messages:
@@ -653,19 +671,6 @@ class MqttIntegration(BaseIntegration):
             retain=True,
         )
 
-        # Outdoor temperature
-        outdoor_temp = (
-            device_values.get("outdoor_temperature")
-            or shared_values.get("outside_temperature")
-            or device_values.get("outside_temperature")
-        )
-        if outdoor_temp is not None:
-            await client.publish(
-                f"{prefix}/{serial}/ha/outdoor_temperature",
-                str(outdoor_temp),
-                retain=True,
-            )
-
         # Occupancy
         is_away = is_device_away(device_values)
         await client.publish(
@@ -834,6 +839,43 @@ class MqttIntegration(BaseIntegration):
         )
 
         logger.debug(f"Published HA state for {serial}")
+
+    async def _publish_outdoor_temperature(self, client: aiomqtt.Client) -> None:
+        """Publish the outdoor temperature from the weather service for all devices.
+
+        Nothing is published while no location is known yet.
+        """
+        if not self._weather_service:
+            return
+        try:
+            temp_c = await self._weather_service.get_outdoor_temperature_c()
+        except Exception as e:
+            logger.error(f"Failed to get outdoor temperature: {e}")
+            return
+        if temp_c is None:
+            logger.debug("No outdoor temperature available yet, not publishing")
+            return
+
+        for serial in self._state_service.get_all_serials():
+            await client.publish(
+                f"{self._topic_prefix}/{serial}/ha/outdoor_temperature",
+                str(temp_c),
+                retain=True,
+            )
+
+    async def _run_outdoor_temperature_loop(self) -> None:
+        """Refresh the outdoor temperature sensor on the weather cache cadence."""
+        interval = max(settings.weather_cache_ttl_seconds, 60.0)
+        while self.enabled:
+            try:
+                await asyncio.sleep(interval)
+                client = self._active_client
+                if client is not None and self._connected:
+                    await self._publish_outdoor_temperature(client)
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.error(f"Outdoor temperature refresh failed: {e}")
 
     async def on_device_connected(self, serial: str) -> None:
         """Handle device connected - publish availability."""
