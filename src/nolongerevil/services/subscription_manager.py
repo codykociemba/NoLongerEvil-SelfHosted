@@ -21,6 +21,30 @@ logger = get_logger(__name__)
 # If a subscription ended within this window, the next subscribe is a "re-subscribe"
 RESUBSCRIBE_WINDOW_SECONDS = 5.0
 
+# A full device bucket has around 200 keys and a full shared bucket around 25.
+# A bucket far below that was only filled from partial PUTs (seen after a fresh
+# install), and pushing it sends the thermostat a stripped copy of its state.
+SPARSE_BUCKET_MIN_KEYS = {"device": 50, "shared": 10}
+
+
+def warn_if_sparse_buckets(objects: list[DeviceObject]) -> None:
+    """Log a warning when a pushed device/shared bucket has very few keys.
+
+    The push still goes out; this only tells the user how to recover.
+    """
+    for obj in objects:
+        bucket = obj.object_key.split(".", 1)[0]
+        min_keys = SPARSE_BUCKET_MIN_KEYS.get(bucket)
+        if min_keys is None or not isinstance(obj.value, dict):
+            continue
+        if len(obj.value) < min_keys:
+            logger.warning(
+                f"Pushing {obj.object_key} with only {len(obj.value)} keys - the server "
+                f"does not have this thermostat's full state yet. Restart the server "
+                f"(or the Home Assistant add-on) after pairing so the thermostat sends "
+                f"its full state again."
+            )
+
 
 @dataclass
 class LongPollSubscription:
@@ -259,6 +283,7 @@ class SubscriptionManager:
             return 0
 
         if isinstance(updated_objects[0], DeviceObject):
+            warn_if_sparse_buckets(updated_objects)  # type: ignore[arg-type]
             return await self.notify_subscribers_with_objects(serial, updated_objects)  # type: ignore
         return await self.notify_subscribers_with_dicts(serial, updated_objects)  # type: ignore
 

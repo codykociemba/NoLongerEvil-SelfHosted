@@ -1,7 +1,11 @@
 """Tests for subscription manager."""
 
+from datetime import datetime
+from unittest.mock import patch
+
 import pytest
 
+from nolongerevil.lib.types import DeviceObject
 from nolongerevil.services.subscription_manager import SubscriptionManager
 
 
@@ -137,3 +141,44 @@ class TestSubscriptionManager:
 
         # Should now be detected as re-subscribe
         assert subscription_manager.is_resubscribe("TEST12345678") is True
+
+
+class TestSparseBucketWarning:
+    """Pushing a nearly empty device/shared bucket logs a restart hint."""
+
+    def _obj(self, key: str, n: int) -> DeviceObject:
+        return DeviceObject(
+            serial="SERIAL1",
+            object_key=key,
+            object_revision=1,
+            object_timestamp=1,
+            value={f"k{i}": i for i in range(n)},
+            updated_at=datetime.now(),
+        )
+
+    @pytest.mark.asyncio
+    async def test_warns_and_still_pushes_sparse_bucket(self):
+        manager = SubscriptionManager()
+        sub = await manager.add_long_poll_subscription("SERIAL1", "s1")
+        with patch("nolongerevil.services.subscription_manager.logger") as log:
+            notified = await manager.notify_all_subscribers(
+                "SERIAL1", [self._obj("shared.SERIAL1", 1)]
+            )
+        assert notified == 1
+        assert not sub.notify_queue.empty()
+        log.warning.assert_called_once()
+        assert "Restart" in log.warning.call_args[0][0]
+
+    @pytest.mark.asyncio
+    async def test_no_warning_for_full_or_other_buckets(self):
+        manager = SubscriptionManager()
+        with patch("nolongerevil.services.subscription_manager.logger") as log:
+            await manager.notify_all_subscribers(
+                "SERIAL1",
+                [
+                    self._obj("device.SERIAL1", 201),
+                    self._obj("shared.SERIAL1", 25),
+                    self._obj("structure.abc", 2),
+                ],
+            )
+        log.warning.assert_not_called()
