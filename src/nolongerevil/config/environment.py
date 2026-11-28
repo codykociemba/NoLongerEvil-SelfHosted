@@ -142,6 +142,10 @@ class Settings(BaseSettings):
         default=1883,
         description="MQTT broker port",
     )
+    mqtt_tls: bool = Field(
+        default=False,
+        description="Connect to the MQTT broker over TLS (mqtts)",
+    )
     mqtt_user: str | None = Field(
         default=None,
         description="MQTT username",
@@ -164,7 +168,8 @@ class Settings(BaseSettings):
         """Get MQTT broker URL from host/port."""
         if not self.mqtt_host:
             return None
-        return f"mqtt://{self.mqtt_host}:{self.mqtt_port}"
+        scheme = "mqtts" if self.mqtt_tls else "mqtt"
+        return f"{scheme}://{self.mqtt_host}:{self.mqtt_port}"
 
     @property
     def api_origin_with_port(self) -> str:
