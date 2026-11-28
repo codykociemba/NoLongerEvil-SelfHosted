@@ -58,7 +58,19 @@ from aiohttp import web
 
 from nolongerevil.config.environment import settings
 from nolongerevil.lib.logger import get_logger
-from nolongerevil.lib.serial_parser import extract_serial_from_request, extract_weave_device_id
+from nolongerevil.lib.mac_alias import (
+    MAC_ALIAS_SERIAL_PREFIX,
+    adopt_mac_ownership,
+    is_mac_alias_trusted,
+    looks_like_mac_serial,
+    objects_to_device_keys,
+    resolve_mac_alias,
+)
+from nolongerevil.lib.serial_parser import (
+    extract_serial_from_request,
+    extract_serial_from_session,
+    extract_weave_device_id,
+)
 from nolongerevil.lib.types import DeviceObject
 from nolongerevil.services.device_availability import DeviceAvailability
 from nolongerevil.services.device_state_service import DeviceStateService
@@ -343,6 +355,63 @@ async def handle_transport_subscribe(request: web.Request) -> web.StreamResponse
     session, chunked, objects = parse_subscribe_body(body)
     if not session:
         session = f"session_{serial}_{int(time.time() * 1000)}"
+
+    # Move service references up so they're available for MAC resolution
+    state_service: DeviceStateService = request.app["state_service"]
+    subscription_manager: SubscriptionManager = request.app["subscription_manager"]
+
+    # Some devices (e.g. Display-2.12) only send their MAC at entry time.
+    # Their session ID is <mac><serial>, so extract the real serial from it.
+    mac_alias = None
+    if session and looks_like_mac_serial(serial):
+        extracted = extract_serial_from_session(session, serial)
+        if extracted and not await is_mac_alias_trusted(request, serial, extracted):
+            logger.warning(
+                f"Not aliasing MAC {serial} to {extracted}: serial is owned by another user"
+            )
+            extracted = None
+        if extracted:
+            logger.debug(f"Resolved MAC-only device {serial} to serial {extracted} via session ID")
+            mac_alias = serial.lower()
+            real_serial = extracted
+            request.app["mac_to_serial"][mac_alias] = real_serial
+            serial = real_serial
+            await adopt_mac_ownership(request, mac_alias, real_serial)
+            # Persist MAC->serial mapping so PUT handler survives restarts
+            await state_service.upsert_object(
+                DeviceObject(
+                    serial=f"{MAC_ALIAS_SERIAL_PREFIX}{mac_alias}",
+                    object_key="mac_alias",
+                    object_revision=1,
+                    object_timestamp=int(time.time() * 1000),
+                    value={"serial": real_serial},
+                    updated_at=datetime.now(),
+                )
+            )
+            # Migrate any MAC-keyed objects to real serial
+            mac_objects = state_service.get_objects_by_serial(mac_alias.upper())
+            if mac_objects:
+                logger.debug(
+                    f"Migrating {len(mac_objects)} objects from {mac_alias.upper()} to {real_serial}"
+                )
+                for mac_obj in mac_objects:
+                    # Rewrite object_key if it contains the MAC
+                    new_key = mac_obj.object_key
+                    if new_key.endswith(mac_alias):
+                        new_key = new_key[: -len(mac_alias)] + real_serial.lower()
+                    await state_service.upsert_object(
+                        DeviceObject(
+                            serial=real_serial,
+                            object_key=new_key,
+                            object_revision=mac_obj.object_revision,
+                            object_timestamp=mac_obj.object_timestamp,
+                            value=mac_obj.value,
+                            updated_at=datetime.now(),
+                        )
+                    )
+                await state_service.delete_device(mac_alias.upper())
+                logger.debug(f"Migration complete, deleted MAC device {mac_alias.upper()}")
+
     weave_device_id = extract_weave_device_id(request)
 
     # Log device-reported wake duration (X-nl-longest-wake is device-to-server only)
@@ -362,9 +431,6 @@ async def handle_transport_subscribe(request: web.Request) -> web.StreamResponse
     if not isinstance(objects, list):
         return web.Response(text="Invalid request: objects array required", status=400)
 
-    state_service: DeviceStateService = request.app["state_service"]
-    subscription_manager: SubscriptionManager = request.app["subscription_manager"]
-
     response_objects: list[DeviceObject] = []
     # Track which client objects we processed (those with valid object_key)
     processed_client_objects: list[dict[str, Any]] = []
@@ -374,6 +440,11 @@ async def handle_transport_subscribe(request: web.Request) -> web.StreamResponse
         object_key = client_obj.get("object_key")
         if not object_key:
             continue
+
+        # Rewrite MAC-based object keys to real serial-based keys
+        if mac_alias and object_key.endswith(mac_alias):
+            object_key = object_key[: -len(mac_alias)] + serial.lower()
+            client_obj = {**client_obj, "object_key": object_key}  # rewrite in dict too
 
         processed_client_objects.append(client_obj)
         object_revision = client_obj.get("object_revision", 0)
@@ -531,6 +602,10 @@ async def handle_transport_subscribe(request: web.Request) -> web.StreamResponse
                 )
             )
 
+    # Before any structure bucket is sent back, drop a manual eco flag the
+    # device has already left.
+    await _sync_manual_eco_from_device(state_service, serial)
+
     # Include user + structure buckets for paired devices.
     # The user bucket's "name" field completes pairing on the device.
     # The structure bucket alone is not sufficient — the device requires
@@ -651,7 +726,9 @@ async def handle_transport_subscribe(request: web.Request) -> web.StreamResponse
     if not chunked:
         # Non-chunked mode - respond immediately (7s timeout on device side)
         if outdated_objects:
-            formatted_objs = [format_object_for_response(obj) for obj in outdated_objects]
+            formatted_objs = objects_to_device_keys(
+                [format_object_for_response(obj) for obj in outdated_objects], mac_alias
+            )
             return web.json_response(
                 {"objects": formatted_objs},
                 headers=_make_response_headers(),
@@ -700,7 +777,9 @@ async def handle_transport_subscribe(request: web.Request) -> web.StreamResponse
 
     # If we have outdated objects, send them immediately
     if outdated_objects:
-        formatted_objs = [format_object_for_response(obj) for obj in outdated_objects]
+        formatted_objs = objects_to_device_keys(
+            [format_object_for_response(obj) for obj in outdated_objects], mac_alias
+        )
         logger.debug(f"Sending {len(outdated_objects)} outdated object(s) immediately for {serial}")
         body_data = json.dumps({"objects": formatted_objs}).encode("utf-8")
         await response.write(body_data)
@@ -737,7 +816,9 @@ async def handle_transport_subscribe(request: web.Request) -> web.StreamResponse
                 timeout=settings.connection_hold_timeout,
             )
             # Real data arrived - send it to wake the device
-            body_bytes = json.dumps({"objects": changed_objects}).encode("utf-8")
+            body_bytes = json.dumps(
+                {"objects": objects_to_device_keys(changed_objects, mac_alias)}
+            ).encode("utf-8")
             await response.write(body_bytes)
             data_sent = True
             total_bytes = len(body_bytes)
@@ -753,7 +834,9 @@ async def handle_transport_subscribe(request: web.Request) -> web.StreamResponse
                         notify_queue.get(),
                         timeout=INTER_CHUNK_BATCH_TIMEOUT,
                     )
-                    body_bytes = json.dumps({"objects": changed_objects}).encode("utf-8")
+                    body_bytes = json.dumps(
+                        {"objects": objects_to_device_keys(changed_objects, mac_alias)}
+                    ).encode("utf-8")
                     await response.write(body_bytes)
                     total_bytes += len(body_bytes)
                     chunk_count += 1
@@ -815,6 +898,11 @@ async def handle_transport_put(request: web.Request) -> web.Response:
     if not serial:
         return web.json_response({"error": "Device serial required"}, status=400)
 
+    state_service: DeviceStateService = request.app["state_service"]
+
+    # Resolve MAC-only devices to their real serial
+    serial, mac_alias = resolve_mac_alias(request, serial)
+
     try:
         body = await request.json()
     except json.JSONDecodeError:
@@ -825,8 +913,6 @@ async def handle_transport_put(request: web.Request) -> web.Response:
     if not isinstance(objects, list):
         return web.Response(text="Invalid request: objects array required", status=400)
 
-    state_service: DeviceStateService = request.app["state_service"]
-
     weave_device_id = extract_weave_device_id(request)
     response_objects: list[dict[str, Any]] = []
     device_object_changed = False
@@ -834,6 +920,10 @@ async def handle_transport_put(request: web.Request) -> web.Response:
     for client_obj in objects:
         object_key = client_obj.get("object_key")
         value = client_obj.get("value")
+
+        # Rewrite MAC-based object keys to real serial-based keys
+        if mac_alias and object_key and object_key.endswith(mac_alias):
+            object_key = object_key[: -len(mac_alias)] + serial.lower()
 
         if not object_key or not value:
             logger.warning(f"No value provided for {serial}/{object_key}")
@@ -929,6 +1019,7 @@ async def handle_transport_put(request: web.Request) -> web.Response:
 
     # Sync user state if device object changed
     if device_object_changed:
+        await _sync_manual_eco_from_device(state_service, serial)
         device_owner = await state_service.storage.get_device_owner(serial)
         if device_owner:
             await state_service.storage.update_user_away_status(device_owner.user_id)
@@ -949,9 +1040,47 @@ async def handle_transport_put(request: web.Request) -> web.Response:
     # which is the correct mechanism.  Removed 2026-02-09.
 
     return web.json_response(
-        {"objects": response_objects},
+        {"objects": objects_to_device_keys(response_objects, mac_alias)},
         headers=_make_response_headers(),
     )
+
+
+async def _sync_manual_eco_from_device(state_service: DeviceStateService, serial: str) -> None:
+    """Clear structure manual_eco_all once the device reports it left manual eco.
+
+    The firmware exits manual eco on its own when the setpoint changes (dial,
+    Nest app, HA/HomeKit). Without this, manual_eco_all stays true and HA keeps
+    showing Eco on / preset away, and the stale flag is re-sent to the device
+    on its next first-connect structure push.
+
+    Only clears when the device's eco.mode_update_timestamp is newer than the
+    server's manual_eco_timestamp, so a device report from before an Eco-on
+    command lands cannot undo that command.
+    """
+    device_obj = state_service.get_object(serial, f"device.{serial}")
+    eco = device_obj.value.get("eco") if device_obj else None
+    if not isinstance(eco, dict) or eco.get("mode") == "manual-eco":
+        return
+    exited_at = eco.get("mode_update_timestamp")
+    if not isinstance(exited_at, (int, float)):
+        return
+
+    for obj in state_service.get_objects_by_serial(serial):
+        if not obj.object_key.startswith("structure.") or not obj.value.get("manual_eco_all"):
+            continue
+        if exited_at <= obj.value.get("manual_eco_timestamp", 0):
+            continue
+        await state_service.merge_object_values(
+            serial=serial,
+            object_key=obj.object_key,
+            values={"manual_eco_all": False, "manual_eco_timestamp": int(time.time())},
+            revision=obj.object_revision + 1,
+            timestamp=int(time.time() * 1000),
+        )
+        logger.info(
+            f"Device {serial} left manual eco (eco.mode={eco.get('mode')}); "
+            f"cleared manual_eco_all on {obj.object_key}"
+        )
 
 
 def _values_equal(a: dict[str, Any] | None, b: dict[str, Any] | None) -> bool:
@@ -996,6 +1125,7 @@ def create_transport_routes(
     app["state_service"] = state_service
     app["subscription_manager"] = subscription_manager
     app["device_availability"] = device_availability
+    app["mac_to_serial"] = {}  # MAC (lowercase, no colons) -> real serial (uppercase)
 
     # Device object listing - specific route first
     app.router.add_get("/nest/transport/device/{serial}", handle_transport_get)

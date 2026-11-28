@@ -11,7 +11,8 @@ Outbound (device → MQTT):
   exposes)
 
 Inbound (MQTT → device):
-- Subscribes to two command topic patterns:
+- Subscribes to three command topic patterns:
+    {prefix}/+/+/set       — atomic raw bucket writes (e.g., .../device/set)
     {prefix}/+/+/+/set     — raw field writes (e.g., .../shared/target_temperature/set)
     {prefix}/+/ha/+/set    — HA-native commands (e.g., .../ha/mode/set)
 - Dispatches commands via execute_command() from command.py, which merges
@@ -30,6 +31,7 @@ import json
 import re
 import ssl
 import time
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
@@ -63,6 +65,7 @@ from nolongerevil.lib.consts import HaPreset
 from nolongerevil.lib.logger import get_logger
 from nolongerevil.lib.types import DeviceStateChange, IntegrationConfig
 from nolongerevil.routes.control.command import CommandError, execute_command
+from nolongerevil.utils.fan_timer import record_server_fan_timer
 
 if TYPE_CHECKING:
     from nolongerevil.services.device_state_service import DeviceStateService
@@ -79,6 +82,7 @@ class MqttIntegration(BaseIntegration):
         config: IntegrationConfig,
         state_service: "DeviceStateService",
         subscription_manager: "SubscriptionManager | None" = None,
+        availability_checker: Callable[[str], bool] | None = None,
     ) -> None:
         """Initialize the MQTT integration.
 
@@ -86,14 +90,19 @@ class MqttIntegration(BaseIntegration):
             config: Integration configuration
             state_service: Device state service
             subscription_manager: Subscription manager for pushing updates to devices
+            availability_checker: Returns whether a device is currently connected.
+                Used when (re)publishing availability after an MQTT (re)connect so a
+                device that has stopped checking in is not reported as online.
         """
         super().__init__(config)
         self._state_service = state_service
         self._subscription_manager = subscription_manager
+        self._availability_checker = availability_checker
         self._client: aiomqtt.Client | None = None
         self._active_client: aiomqtt.Client | None = None
         self._listener_task: asyncio.Task[None] | None = None
         self._connected = False
+        self._last_discovery: dict[str, str] = {}
 
         # Parse configuration with TypeScript-matching defaults
         self._broker_url = self.get_config_value("brokerUrl", "mqtt://localhost:1883")
@@ -157,6 +166,7 @@ class MqttIntegration(BaseIntegration):
                 async with self._client as client:
                     self._active_client = client
                     self._connected = True
+                    self._last_discovery.clear()  # broker may have lost retained configs
                     logger.info("MQTT connected")
 
                     # Subscribe to command topics
@@ -170,7 +180,10 @@ class MqttIntegration(BaseIntegration):
 
                     # Listen for messages
                     async for message in client.messages:
-                        await self._handle_message(client, message)
+                        try:
+                            await self._handle_message(client, message)
+                        except Exception:  # one bad command must not end the listener
+                            logger.exception("Failed to handle MQTT message")
 
             except aiomqtt.MqttError as e:
                 logger.error(f"MQTT connection error: {e}")
@@ -183,17 +196,25 @@ class MqttIntegration(BaseIntegration):
 
     async def _subscribe_to_commands(self, client: aiomqtt.Client) -> None:
         """Subscribe to command topics."""
+        for topic in self._command_subscriptions():
+            await client.subscribe(topic)
+            logger.debug(f"Subscribed to {topic}")
+
+    def _command_subscriptions(self) -> list[str]:
+        """Return the command topic filters to subscribe to.
+
+        HA command topics (``{prefix}/{serial}/ha/{cmd}/set``) also match the raw
+        filter ``{prefix}/+/+/+/set``. Subscribing to both makes the broker deliver
+        every HA command twice (once per matching subscription), so the command is
+        executed twice. Use only the raw filters when they cover everything we
+        handle; ``_handle_message`` routes by topic shape.
+        """
         prefix = self._topic_prefix
-
-        # Raw command topics
         if self._publish_raw:
-            await client.subscribe(f"{prefix}/+/+/+/set")
-            logger.debug(f"Subscribed to {prefix}/+/+/+/set")
-
-        # HA command topics
+            return [f"{prefix}/+/+/set", f"{prefix}/+/+/+/set"]
         if self._ha_discovery:
-            await client.subscribe(f"{prefix}/+/ha/+/set")
-            logger.debug(f"Subscribed to {prefix}/+/ha/+/set")
+            return [f"{prefix}/+/ha/+/set"]
+        return []
 
     async def _handle_message(
         self,
@@ -210,13 +231,18 @@ class MqttIntegration(BaseIntegration):
         else:
             payload = ""
 
-        # Handle HA command topics
-        if "/ha/" in topic and topic.endswith("/set"):
-            await self._handle_ha_command(topic, payload)
+        if not topic.endswith("/set"):
+            return
+
+        # Handle HA command topics. They arrive through the raw filter too, so
+        # keep handling them when only publishRaw is on, as before.
+        if "/ha/" in topic:
+            if self._ha_discovery or self._publish_raw:
+                await self._handle_ha_command(topic, payload)
             return
 
         # Handle raw command topics
-        if topic.endswith("/set"):
+        if self._publish_raw:
             await self._handle_raw_command(topic, payload)
 
     async def _handle_ha_command(self, topic: str, payload: str) -> None:
@@ -231,8 +257,8 @@ class MqttIntegration(BaseIntegration):
         serial, command = match.groups()
         logger.info(f"HA Command: {serial}/{command} = {payload}")
 
-        device_obj = self._state_service.get_object(serial, f"device.{serial}")
-        shared_obj = self._state_service.get_object(serial, f"shared.{serial}")
+        device_obj = self._state_service.get_object_by_prefix(serial, "device.")
+        shared_obj = self._state_service.get_object_by_prefix(serial, "shared.")
 
         if not device_obj or not shared_obj:
             logger.warning(f"Device {serial} not fully initialized")
@@ -302,7 +328,8 @@ class MqttIntegration(BaseIntegration):
                         "set_away",
                         True,
                     )
-                elif payload.lower() == HaPreset.HOME:
+                # HA always offers a "none" preset; treat it as leaving Eco.
+                elif payload.lower() in (HaPreset.HOME, "none"):
                     await execute_command(
                         self._state_service,
                         self._subscription_manager,
@@ -317,6 +344,16 @@ class MqttIntegration(BaseIntegration):
                         serial,
                         "set_away",
                         True,
+                    )
+
+            elif command == "eco_switch":
+                if payload.upper() in ("ON", "OFF"):
+                    await execute_command(
+                        self._state_service,
+                        self._subscription_manager,
+                        serial,
+                        "set_away",
+                        payload.upper() == "ON",
                     )
 
             elif command == "fan_duration":
@@ -354,39 +391,55 @@ class MqttIntegration(BaseIntegration):
             await self._publish_ha_state(self._active_client, serial)
 
     async def _handle_raw_command(self, topic: str, payload: str) -> None:
-        """Handle raw MQTT command."""
+        """Handle an atomic bucket or legacy single-field raw MQTT command."""
         prefix = self._topic_prefix
         escaped_prefix = re.escape(prefix)
-        match = re.match(rf"^{escaped_prefix}/([^/]+)/([^/]+)/([^/]+)/set$", topic)
-        if not match:
+        field_match = re.match(rf"^{escaped_prefix}/([^/]+)/([^/]+)/([^/]+)/set$", topic)
+        bucket_match = re.match(rf"^{escaped_prefix}/([^/]+)/([^/]+)/set$", topic)
+        if not field_match and not bucket_match:
             return
 
-        serial, object_type, field = match.groups()
+        if field_match:
+            serial, object_type, field = field_match.groups()
+            value: Any = payload
+            try:
+                value = json.loads(payload)
+            except json.JSONDecodeError:
+                with contextlib.suppress(ValueError):
+                    value = float(payload)
+            values = {field: value}
+            command_description = f"{object_type}.{field} = {value}"
+        else:
+            assert bucket_match is not None
+            serial, object_type = bucket_match.groups()
+            try:
+                parsed_payload = json.loads(payload)
+            except json.JSONDecodeError:
+                logger.warning(f"Invalid raw bucket JSON for {serial}/{object_type}")
+                return
+            if not isinstance(parsed_payload, dict) or not parsed_payload:
+                logger.warning(
+                    f"Raw bucket command for {serial}/{object_type} must be a non-empty object"
+                )
+                return
+            values = parsed_payload
+            command_description = f"{object_type} = {values}"
 
-        # Parse value
-        value: Any = payload
-        try:
-            value = json.loads(payload)
-        except json.JSONDecodeError:
-            import contextlib
-
-            with contextlib.suppress(ValueError):
-                value = float(payload)
-
-        logger.info(f"Raw Command: {serial}/{object_type}.{field} = {value}")
+        logger.info(f"Raw Command: {serial}/{command_description}")
 
         from datetime import datetime
 
         from nolongerevil.lib.types import DeviceObject
 
-        object_key = f"{object_type}.{serial}"
-        current_obj = self._state_service.get_object(serial, object_key)
+        current_obj = self._state_service.get_object_by_prefix(serial, f"{object_type}.")
 
         if not current_obj:
-            logger.warning(f"Object not found: {object_key}")
+            logger.warning(f"Object not found: {object_type}.{serial}")
             return
 
-        new_value = {**current_obj.value, field: value}
+        object_key = current_obj.object_key
+
+        new_value = {**current_obj.value, **values}
         new_revision = current_obj.object_revision + 1
         new_timestamp = int(time.time() * 1000)
 
@@ -399,7 +452,9 @@ class MqttIntegration(BaseIntegration):
             updated_at=datetime.now(),
         )
         await self._state_service.upsert_object(obj)
-        logger.info(f"Applied raw command to {serial}: {{{field}: {value}}}")
+        if object_key == f"device.{serial}":
+            record_server_fan_timer(serial, values)
+        logger.info(f"Applied raw command to {serial}: {values}")
 
         # Push to subscribed device immediately
         if self._subscription_manager:
@@ -413,7 +468,7 @@ class MqttIntegration(BaseIntegration):
 
         from nolongerevil.lib.types import DeviceObject
 
-        object_key = f"device.{serial}"
+        object_key = current_obj.object_key
         new_value = {**current_obj.value, field: value}
         new_revision = current_obj.object_revision + 1
         new_timestamp = int(time.time() * 1000)
@@ -427,6 +482,7 @@ class MqttIntegration(BaseIntegration):
             updated_at=datetime.now(),
         )
         await self._state_service.upsert_object(obj)
+        record_server_fan_timer(serial, {field: value})
         logger.info(f"Applied MQTT command to {serial}: {{{field}: {value}}}")
 
         # Push to subscribed device immediately
@@ -501,8 +557,8 @@ class MqttIntegration(BaseIntegration):
         """Publish Home Assistant formatted state for a device."""
         prefix = self._topic_prefix
 
-        device_obj = self._state_service.get_object(serial, f"device.{serial}")
-        shared_obj = self._state_service.get_object(serial, f"shared.{serial}")
+        device_obj = self._state_service.get_object_by_prefix(serial, "device.")
+        shared_obj = self._state_service.get_object_by_prefix(serial, "shared.")
 
         if not device_obj or not shared_obj:
             logger.warning(f"Cannot publish HA state for {serial} - missing objects")
@@ -587,6 +643,13 @@ class MqttIntegration(BaseIntegration):
         await client.publish(
             f"{prefix}/{serial}/ha/preset",
             preset,
+            retain=True,
+        )
+
+        # Eco switch: on whenever the preset is eco or away
+        await client.publish(
+            f"{prefix}/{serial}/ha/eco_switch",
+            "OFF" if preset == HaPreset.HOME else "ON",
             retain=True,
         )
 
@@ -742,10 +805,10 @@ class MqttIntegration(BaseIntegration):
         if fan_timeout and isinstance(fan_timeout, (int, float)):
             now_seconds = int(time.time())
             if fan_timeout > now_seconds:
-                minutes_remaining = max(0, (fan_timeout - now_seconds) // 60)
+                fan_minutes_remaining = max(0, (fan_timeout - now_seconds) // 60)
                 await client.publish(
                     f"{prefix}/{serial}/ha/fan_timer_remaining",
-                    str(minutes_remaining),
+                    str(fan_minutes_remaining),
                     retain=True,
                 )
             else:
@@ -806,8 +869,8 @@ class MqttIntegration(BaseIntegration):
             client: MQTT client
             serial: Device serial
         """
-        device_obj = self._state_service.get_object(serial, f"device.{serial}")
-        shared_obj = self._state_service.get_object(serial, f"shared.{serial}")
+        device_obj = self._state_service.get_object_by_prefix(serial, "device.")
+        shared_obj = self._state_service.get_object_by_prefix(serial, "shared.")
 
         device_values = device_obj.value if device_obj else {}
         shared_values = shared_obj.value if shared_obj else {}
@@ -821,7 +884,11 @@ class MqttIntegration(BaseIntegration):
         )
 
         for topic, payload in configs:
-            await client.publish(topic, json.dumps(payload), retain=True)
+            serialized = json.dumps(payload)
+            if self._last_discovery.get(topic) == serialized:
+                continue
+            await client.publish(topic, serialized, retain=True)
+            self._last_discovery[topic] = serialized
 
         ha_mode = nest_mode_to_ha(shared_values.get("target_temperature_type"))
         logger.info(f"Published HA discovery for {serial} (mode: {ha_mode})")
@@ -844,6 +911,20 @@ class MqttIntegration(BaseIntegration):
             except Exception as e:
                 logger.error(f"Failed to publish discovery for {serial}: {e}")
 
+    def _is_device_available(self, serial: str) -> bool:
+        """Return whether a device is currently connected.
+
+        Falls back to True when no availability source is configured, which
+        preserves the previous behavior.
+        """
+        if self._availability_checker is None:
+            return True
+        try:
+            return self._availability_checker(serial)
+        except Exception as e:
+            logger.warning(f"Availability check failed for {serial}: {e}")
+            return True
+
     async def _publish_initial_state(self, client: aiomqtt.Client) -> None:
         """Publish initial state and availability for all known devices."""
         serials = self._state_service.get_all_serials()
@@ -851,8 +932,8 @@ class MqttIntegration(BaseIntegration):
 
         for serial in serials:
             try:
-                device_obj = self._state_service.get_object(serial, f"device.{serial}")
-                shared_obj = self._state_service.get_object(serial, f"shared.{serial}")
+                device_obj = self._state_service.get_object_by_prefix(serial, "device.")
+                shared_obj = self._state_service.get_object_by_prefix(serial, "shared.")
 
                 if device_obj:
                     # Publish raw state
@@ -866,10 +947,13 @@ class MqttIntegration(BaseIntegration):
                 if self._ha_discovery and device_obj and shared_obj:
                     await self._publish_ha_state(client, serial)
 
-                # Publish availability
+                # Publish availability. This runs on every MQTT (re)connect, so it
+                # must reflect whether the device is actually checking in; blindly
+                # publishing "online" would mask a device that has gone silent.
+                availability = "online" if self._is_device_available(serial) else "offline"
                 availability_topic = build_availability_topic(self._topic_prefix, serial)
-                await client.publish(availability_topic, "online", retain=True)
-                logger.info(f"Published availability to {availability_topic}: online")
+                await client.publish(availability_topic, availability, retain=True)
+                logger.info(f"Published availability to {availability_topic}: {availability}")
 
             except Exception as e:
                 logger.error(f"Failed to publish initial state for {serial}: {e}")
