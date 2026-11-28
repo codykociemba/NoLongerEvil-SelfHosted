@@ -58,6 +58,8 @@ services:
       # - MQTT_PORT=1883
       # - MQTT_USER=
       # - MQTT_PASSWORD=
+      # Or read the password from a Docker secret instead (also MQTT_USER_FILE, CONTROL_PASSWORD_FILE):
+      # - MQTT_PASSWORD_FILE=/run/secrets/mqtt_password
       # - MQTT_TOPIC_PREFIX=nolongerevil
       # - MQTT_DISCOVERY_PREFIX=homeassistant
     healthcheck:
