@@ -130,6 +130,7 @@ To enable MQTT integration for Home Assistant:
 |----------|---------|-------------|
 | `MQTT_HOST` | - | MQTT broker hostname (required to enable MQTT) |
 | `MQTT_PORT` | `1883` | MQTT broker port |
+| `MQTT_TLS` | `false` | Connect to the broker over TLS (usually with `MQTT_PORT=8883`) |
 | `MQTT_USER` | - | MQTT username (optional) |
 | `MQTT_PASSWORD` | - | MQTT password (optional) |
 | `MQTT_USER_FILE`, `MQTT_PASSWORD_FILE` | - | Read the MQTT username or password from a file instead, e.g. a Docker secret at `/run/secrets/mqtt_password` |

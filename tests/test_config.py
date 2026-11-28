@@ -39,6 +39,17 @@ class TestSettings:
         assert settings.server_port == 8443
         assert settings.debug_logging is True
 
+    def test_mqtt_broker_url_plain_by_default(self):
+        settings = Settings(mqtt_host="broker", mqtt_port=1883)
+        assert settings.mqtt_broker_url == "mqtt://broker:1883"
+
+    def test_mqtt_broker_url_tls(self, monkeypatch):
+        monkeypatch.setenv("MQTT_HOST", "broker")
+        monkeypatch.setenv("MQTT_PORT", "8883")
+        monkeypatch.setenv("MQTT_TLS", "true")
+        settings = Settings()
+        assert settings.mqtt_broker_url == "mqtts://broker:8883"
+
 
 class TestSecretFiles:
     """Secrets can be read from *_FILE paths (Docker secrets)."""
