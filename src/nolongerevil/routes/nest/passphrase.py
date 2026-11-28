@@ -1,7 +1,7 @@
 """Nest passphrase endpoint - entry key generation for device pairing."""
 
 import time
-from datetime import UTC, datetime
+from datetime import datetime
 
 from aiohttp import web
 
@@ -102,7 +102,7 @@ async def handle_passphrase(request: web.Request) -> web.Response:
 
     # Check for existing unexpired unclaimed key first
     existing_key = await state_service.storage.get_latest_entry_key_by_serial(serial)
-    if existing_key and not existing_key.claimed_by and existing_key.expires_at > datetime.now(UTC):
+    if existing_key and not existing_key.claimed_by and existing_key.expires_at > datetime.now():
         expires_ms = int(existing_key.expires_at.timestamp() * 1000)
         logger.debug(f"Returning existing entry key for {serial}: {existing_key.code}")
         return web.json_response(
