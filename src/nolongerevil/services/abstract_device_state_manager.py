@@ -154,6 +154,11 @@ class AbstractDeviceStateManager(ABC):
         """Cache weather data."""
         pass
 
+    @abstractmethod
+    async def get_latest_cached_weather(self) -> WeatherData | None:
+        """Get the most recently fetched cached weather data, for any location."""
+        pass
+
     # API key operations
     @abstractmethod
     async def create_api_key(self, api_key: APIKey) -> None:

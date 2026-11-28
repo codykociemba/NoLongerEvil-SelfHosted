@@ -13,6 +13,7 @@ if TYPE_CHECKING:
     from nolongerevil.services.device_availability import DeviceAvailability
     from nolongerevil.services.device_state_service import DeviceStateService
     from nolongerevil.services.subscription_manager import SubscriptionManager
+    from nolongerevil.services.weather_service import WeatherService
 
 logger = get_logger(__name__)
 
@@ -35,6 +36,7 @@ class IntegrationManager:
         state_service: "DeviceStateService",
         subscription_manager: "SubscriptionManager | None" = None,
         device_availability: "DeviceAvailability | None" = None,
+        weather_service: "WeatherService | None" = None,
     ) -> None:
         """Initialize the integration manager.
 
@@ -44,11 +46,13 @@ class IntegrationManager:
             subscription_manager: Subscription manager for pushing updates to devices
             device_availability: Device availability tracker, so integrations
                 can report real connectivity when they (re)connect
+            weather_service: Weather service, source of the outdoor temperature
         """
         self._storage = storage
         self._state_service = state_service
         self._subscription_manager = subscription_manager
         self._device_availability = device_availability
+        self._weather_service = weather_service
         self._integrations: dict[str, BaseIntegration] = {}  # user_id:type -> integration
         self._poll_task: asyncio.Task[None] | None = None
         self._running = False
@@ -130,6 +134,7 @@ class IntegrationManager:
                 availability_checker=(
                     self._device_availability.is_available if self._device_availability else None
                 ),
+                weather_service=self._weather_service,
             )
 
         logger.warning(f"Unknown integration type: {config.type}")
