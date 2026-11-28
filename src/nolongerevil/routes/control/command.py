@@ -17,9 +17,10 @@ Supported commands:
 - set_schedule:       Full weekly schedule replacement (ver 2) → schedule bucket
 - set_schedule_mode:  Schedule mode (HEAT/COOL/RANGE) → shared bucket
 - set_device_setting: Generic setter for ~45 whitelisted device fields → device bucket
+- set_label:          Thermostat name (shared.label) → shared bucket
 
 Bucket routing (COMMAND_OBJECT_KEYS):
-- shared.{serial}:     temperature, mode, schedule_mode
+- shared.{serial}:     temperature, mode, schedule_mode, label
 - device.{serial}:     fan, eco temps, whitelisted device settings
 - structure.{id}:      manual_eco_all, manual_eco_timestamp
 - schedule.{serial}:   full schedule (replacement, not merge)
@@ -454,6 +455,38 @@ async def set_device_setting(
     return value
 
 
+LABEL_MAX_LENGTH = 64
+
+
+async def set_label(
+    _state_service: DeviceStateService,
+    _serial: str,
+    value: Any,
+) -> dict[str, Any]:
+    """Set the thermostat's name (shared.label).
+
+    Home Assistant and MQTT use the label as the device name. An empty
+    string clears it, so the name falls back to the room or the serial.
+
+    Args:
+        _state_service: Device state service (unused)
+        _serial: Device serial (unused)
+        value: New name
+
+    Returns:
+        Updated values
+
+    Raises:
+        CommandError: If value is not a string or is too long
+    """
+    if not isinstance(value, str):
+        raise CommandError("set_label value must be a string")
+    label = value.strip()
+    if len(label) > LABEL_MAX_LENGTH:
+        raise CommandError(f"Name must be at most {LABEL_MAX_LENGTH} characters")
+    return {"label": label}
+
+
 # Command registry
 COMMAND_HANDLERS: dict[str, CommandHandler] = {
     "set_temperature": set_temperature,
@@ -464,6 +497,7 @@ COMMAND_HANDLERS: dict[str, CommandHandler] = {
     "set_schedule": set_schedule,
     "set_schedule_mode": set_schedule_mode,
     "set_device_setting": set_device_setting,
+    "set_label": set_label,
 }
 
 # Object key routing for each command
@@ -476,6 +510,7 @@ COMMAND_OBJECT_KEYS: dict[str, str] = {
     "set_schedule": "schedule",
     "set_schedule_mode": "shared",
     "set_device_setting": "device",
+    "set_label": "shared",
 }
 
 

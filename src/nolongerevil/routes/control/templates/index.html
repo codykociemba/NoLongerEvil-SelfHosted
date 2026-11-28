@@ -959,6 +959,15 @@
       }
     }
 
+    async function renameDevice(serial) {
+      const d = lastDevices.find(x => x.serial === serial);
+      const current = d && d.name && d.name !== serial ? d.name : '';
+      const name = prompt('Thermostat name (leave empty to clear):', current);
+      if (name === null) return;
+      const j = await sendCommand(serial, 'set_label', name.trim());
+      if (j && !j.success) alert('Failed: ' + (j.message || 'Unknown error'));
+    }
+
     function adjustHumidity(serial, current, delta) {
       const target = Math.max(10, Math.min(60, current + delta));
       sendCommand(serial, 'set_device_setting', {
@@ -1694,7 +1703,7 @@
             '<div class="card-identity">' +
               '<span class="online-dot ' + (on ? 'on' : 'off') + '" title="' + (on ? 'Online' : 'Offline') + '"></span>' +
               '<div>' +
-                '<h3>' + esc(d.name || S) + '</h3>' +
+                '<h3>' + esc(d.name || S) + ' <button class="btn-icon" style="font-size:13px;padding:1px 4px;vertical-align:middle" onclick="renameDevice(' + q + ')" title="Rename thermostat"><i class="mdi mdi-pencil-outline"></i></button></h3>' +
                 '<div class="card-serial">' + esc(S) + '</div>' +
                 (d.api_key ? '<div class="card-serial" style="margin-top:2px" title="Device api_key — needed to configure via local API">api_key: ' + esc(d.api_key) + ' <button class="btn-icon" style="font-size:11px;padding:1px 4px;vertical-align:middle" onclick="copyApiKey(' + q + ', this)" title="Copy api_key"><i class="mdi mdi-content-copy"></i></button></div>' : '') +
                 ls +
