@@ -37,6 +37,7 @@ from urllib.parse import urlparse
 
 import aiomqtt
 
+from nolongerevil.config import settings
 from nolongerevil.integrations.base_integration import BaseIntegration
 from nolongerevil.integrations.mqtt.consts import (
     ALL_TEMPERATURE_TOPIC_SUFFIXES,
@@ -70,6 +71,7 @@ from nolongerevil.utils.fan_timer import record_server_fan_timer
 if TYPE_CHECKING:
     from nolongerevil.services.device_state_service import DeviceStateService
     from nolongerevil.services.subscription_manager import SubscriptionManager
+    from nolongerevil.services.weather_service import WeatherService
 
 logger = get_logger(__name__)
 
@@ -83,6 +85,7 @@ class MqttIntegration(BaseIntegration):
         state_service: "DeviceStateService",
         subscription_manager: "SubscriptionManager | None" = None,
         availability_checker: Callable[[str], bool] | None = None,
+        weather_service: "WeatherService | None" = None,
     ) -> None:
         """Initialize the MQTT integration.
 
@@ -93,16 +96,21 @@ class MqttIntegration(BaseIntegration):
             availability_checker: Returns whether a device is currently connected.
                 Used when (re)publishing availability after an MQTT (re)connect so a
                 device that has stopped checking in is not reported as online.
+            weather_service: Source of the outdoor temperature sensor, published
+                on its own cadence rather than on device updates.
         """
         super().__init__(config)
         self._state_service = state_service
         self._subscription_manager = subscription_manager
         self._availability_checker = availability_checker
+        self._weather_service = weather_service
+        self._weather_task: asyncio.Task[None] | None = None
         self._client: aiomqtt.Client | None = None
         self._active_client: aiomqtt.Client | None = None
         self._listener_task: asyncio.Task[None] | None = None
         self._connected = False
         self._last_discovery: dict[str, str] = {}
+        self._last_state: dict[str, str] = {}
 
         # Parse configuration with TypeScript-matching defaults
         self._broker_url = self.get_config_value("brokerUrl", "mqtt://localhost:1883")
@@ -117,6 +125,8 @@ class MqttIntegration(BaseIntegration):
         """Initialize the MQTT connection."""
         try:
             await self._connect()
+            if self._ha_discovery and self._weather_service:
+                self._weather_task = asyncio.create_task(self._run_outdoor_temperature_loop())
             logger.info(f"MQTT integration initialized for {self._broker_url}")
         except Exception as e:
             logger.error(f"Failed to initialize MQTT integration: {e}")
@@ -125,6 +135,12 @@ class MqttIntegration(BaseIntegration):
     async def shutdown(self) -> None:
         """Shutdown the MQTT connection."""
         self._connected = False
+
+        if self._weather_task:
+            self._weather_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._weather_task
+            self._weather_task = None
 
         if self._listener_task:
             self._listener_task.cancel()
@@ -167,6 +183,7 @@ class MqttIntegration(BaseIntegration):
                     self._active_client = client
                     self._connected = True
                     self._last_discovery.clear()  # broker may have lost retained configs
+                    self._last_state.clear()
                     logger.info("MQTT connected")
 
                     # Subscribe to command topics
@@ -177,6 +194,9 @@ class MqttIntegration(BaseIntegration):
                         await self._publish_all_discoveries(client)
 
                     await self._publish_initial_state(client)
+
+                    if self._ha_discovery:
+                        await self._publish_outdoor_temperature(client)
 
                     # Listen for messages
                     async for message in client.messages:
@@ -513,6 +533,13 @@ class MqttIntegration(BaseIntegration):
         except Exception as e:
             logger.error(f"Failed to publish state change: {e}")
 
+    async def _publish_state(self, client: aiomqtt.Client, topic: str, payload: str) -> None:
+        """Publish a retained state value, skipping it when it has not changed."""
+        if self._last_state.get(topic) == payload:
+            return
+        await client.publish(topic, payload, retain=True)
+        self._last_state[topic] = payload
+
     async def _publish_raw_state(
         self,
         client: aiomqtt.Client,
@@ -525,13 +552,13 @@ class MqttIntegration(BaseIntegration):
 
         # Publish full object
         full_topic = build_state_topic(prefix, serial, object_type)
-        await client.publish(full_topic, json.dumps(values), retain=True)
+        await self._publish_state(client, full_topic, json.dumps(values))
 
         # Publish individual fields
         for field, value in values.items():
             field_topic = build_state_topic(prefix, serial, object_type, field)
             payload = json.dumps(value) if isinstance(value, (dict, list)) else str(value)
-            await client.publish(field_topic, payload, retain=True)
+            await self._publish_state(client, field_topic, payload)
 
     def _get_structure_values(self, serial: str) -> dict[str, Any] | None:
         """Get structure bucket values for a device.
@@ -579,18 +606,16 @@ class MqttIntegration(BaseIntegration):
             "current_temperature"
         )
         if current_temp is not None:
-            await client.publish(
-                f"{prefix}/{serial}/ha/current_temperature",
-                str(current_temp),
-                retain=True,
+            await self._publish_state(
+                client, f"{prefix}/{serial}/ha/current_temperature", str(current_temp)
             )
 
         # Current humidity
         if "current_humidity" in device_values:
-            await client.publish(
+            await self._publish_state(
+                client,
                 f"{prefix}/{serial}/ha/current_humidity",
                 str(device_values["current_humidity"]),
-                retain=True,
             )
 
         # Target temperatures - publish based on mode
@@ -600,105 +625,62 @@ class MqttIntegration(BaseIntegration):
         # Clear topics not allowed for current mode (in case we switched modes)
         for suffix in ALL_TEMPERATURE_TOPIC_SUFFIXES:
             if suffix not in allowed_suffixes:
-                await client.publish(f"{prefix}/{serial}/ha/{suffix}", "", retain=True)
+                await self._publish_state(client, f"{prefix}/{serial}/ha/{suffix}", "")
 
         # Publish allowed temperature topics
         for topic in allowed_topics:
             value = shared_values.get(topic.topic_suffix)
             if value is not None:
-                await client.publish(
-                    f"{prefix}/{serial}/ha/{topic.topic_suffix}",
-                    str(value),
-                    retain=True,
+                await self._publish_state(
+                    client, f"{prefix}/{serial}/ha/{topic.topic_suffix}", str(value)
                 )
 
         # Mode - publish (already calculated above)
-        await client.publish(
-            f"{prefix}/{serial}/ha/mode",
-            ha_mode,
-            retain=True,
-        )
+        await self._publish_state(client, f"{prefix}/{serial}/ha/mode", ha_mode)
 
         # HVAC action
         action = derive_hvac_action(device_values, shared_values)
-        await client.publish(
-            f"{prefix}/{serial}/ha/action",
-            action,
-            retain=True,
-        )
+        await self._publish_state(client, f"{prefix}/{serial}/ha/action", action)
 
         # Fan mode - only publish when the device has a fan
         has_fan = shared_values.get("has_fan", device_values.get("has_fan", False))
         if has_fan:
             fan_mode = get_fan_mode(device_values)
-            await client.publish(
-                f"{prefix}/{serial}/ha/fan_mode",
-                fan_mode,
-                retain=True,
-            )
+            await self._publish_state(client, f"{prefix}/{serial}/ha/fan_mode", fan_mode)
 
         # Preset mode (requires structure bucket for authoritative away state)
         structure_values = self._get_structure_values(serial)
         preset = get_preset_mode(device_values, shared_values, structure_values)
-        await client.publish(
-            f"{prefix}/{serial}/ha/preset",
-            preset,
-            retain=True,
-        )
+        await self._publish_state(client, f"{prefix}/{serial}/ha/preset", preset)
 
         # Eco switch: on whenever the preset is eco or away
-        await client.publish(
-            f"{prefix}/{serial}/ha/eco_switch",
-            "OFF" if preset == HaPreset.HOME else "ON",
-            retain=True,
+        await self._publish_state(
+            client, f"{prefix}/{serial}/ha/eco_switch", "OFF" if preset == HaPreset.HOME else "ON"
         )
-
-        # Outdoor temperature
-        outdoor_temp = (
-            device_values.get("outdoor_temperature")
-            or shared_values.get("outside_temperature")
-            or device_values.get("outside_temperature")
-        )
-        if outdoor_temp is not None:
-            await client.publish(
-                f"{prefix}/{serial}/ha/outdoor_temperature",
-                str(outdoor_temp),
-                retain=True,
-            )
 
         # Occupancy
         is_away = is_device_away(device_values)
-        await client.publish(
-            f"{prefix}/{serial}/ha/occupancy",
-            HaPreset.AWAY if is_away else HaPreset.HOME,
-            retain=True,
+        await self._publish_state(
+            client, f"{prefix}/{serial}/ha/occupancy", HaPreset.AWAY if is_away else HaPreset.HOME
         )
 
         # Fan running
         fan_running = is_fan_running(shared_values)
-        await client.publish(
-            f"{prefix}/{serial}/ha/fan_running",
-            str(fan_running).lower(),
-            retain=True,
+        await self._publish_state(
+            client, f"{prefix}/{serial}/ha/fan_running", str(fan_running).lower()
         )
 
         # Eco active
         eco_active = is_eco_active(device_values)
-        await client.publish(
-            f"{prefix}/{serial}/ha/eco",
-            str(eco_active).lower(),
-            retain=True,
-        )
+        await self._publish_state(client, f"{prefix}/{serial}/ha/eco", str(eco_active).lower())
 
         # Battery level (convert voltage to percentage)
         battery_voltage = device_values.get("battery_level")
         if battery_voltage is not None:
             try:
                 battery_percent = battery_voltage_to_percent(float(battery_voltage))
-                await client.publish(
-                    f"{prefix}/{serial}/ha/battery",
-                    str(battery_percent),
-                    retain=True,
+                await self._publish_state(
+                    client, f"{prefix}/{serial}/ha/battery", str(battery_percent)
                 )
             except (ValueError, TypeError):
                 pass  # Skip if battery_level is not a valid number
@@ -708,19 +690,15 @@ class MqttIntegration(BaseIntegration):
         if rssi is not None:
             # RSSI is reported as positive value, convert to negative dBm
             rssi_dbm = -abs(float(rssi))
-            await client.publish(
-                f"{prefix}/{serial}/ha/rssi",
-                str(rssi_dbm),
-                retain=True,
-            )
+            await self._publish_state(client, f"{prefix}/{serial}/ha/rssi", str(rssi_dbm))
 
         # Filter replacement needed
         filter_replacement = device_values.get("filter_replacement_needed")
         if filter_replacement is not None:
-            await client.publish(
+            await self._publish_state(
+                client,
                 f"{prefix}/{serial}/ha/filter_replacement_needed",
                 str(filter_replacement).lower(),
-                retain=True,
             )
 
         # Filter runtime (convert seconds to days)
@@ -728,10 +706,8 @@ class MqttIntegration(BaseIntegration):
         if filter_runtime_sec is not None:
             try:
                 filter_runtime_days = round(float(filter_runtime_sec) / 86400, 1)
-                await client.publish(
-                    f"{prefix}/{serial}/ha/filter_runtime_days",
-                    str(filter_runtime_days),
-                    retain=True,
+                await self._publish_state(
+                    client, f"{prefix}/{serial}/ha/filter_runtime_days", str(filter_runtime_days)
                 )
             except (ValueError, TypeError):
                 pass
@@ -747,10 +723,8 @@ class MqttIntegration(BaseIntegration):
                     minutes_remaining = (target_timestamp - now_seconds) // 60
                 else:
                     minutes_remaining = 0
-                await client.publish(
-                    f"{prefix}/{serial}/ha/time_to_target",
-                    str(minutes_remaining),
-                    retain=True,
+                await self._publish_state(
+                    client, f"{prefix}/{serial}/ha/time_to_target", str(minutes_remaining)
                 )
             except (ValueError, TypeError):
                 pass
@@ -758,47 +732,37 @@ class MqttIntegration(BaseIntegration):
         # Sunlight correction active
         sunlight_correction = device_values.get("sunlight_correction_active")
         if sunlight_correction is not None:
-            await client.publish(
+            await self._publish_state(
+                client,
                 f"{prefix}/{serial}/ha/sunlight_correction_active",
                 str(sunlight_correction).lower(),
-                retain=True,
             )
 
         # Compressor lockout timeout (from device bucket, not shared)
         compressor_lockout = device_values.get("compressor_lockout_timeout")
         if compressor_lockout is not None:
-            await client.publish(
-                f"{prefix}/{serial}/ha/compressor_lockout_timeout",
-                str(compressor_lockout),
-                retain=True,
+            await self._publish_state(
+                client, f"{prefix}/{serial}/ha/compressor_lockout_timeout", str(compressor_lockout)
             )
 
         # Learning mode
         learning_mode = device_values.get("learning_mode")
         if learning_mode is not None:
-            await client.publish(
-                f"{prefix}/{serial}/ha/learning_mode",
-                str(learning_mode).lower(),
-                retain=True,
+            await self._publish_state(
+                client, f"{prefix}/{serial}/ha/learning_mode", str(learning_mode).lower()
             )
 
         # Heat pump ready
         heat_pump_ready = device_values.get("heatpump_ready")
         if heat_pump_ready is not None:
-            await client.publish(
-                f"{prefix}/{serial}/ha/heat_pump_ready",
-                str(heat_pump_ready).lower(),
-                retain=True,
+            await self._publish_state(
+                client, f"{prefix}/{serial}/ha/heat_pump_ready", str(heat_pump_ready).lower()
             )
 
         # Local IP
         local_ip = device_values.get("local_ip")
         if local_ip is not None:
-            await client.publish(
-                f"{prefix}/{serial}/ha/local_ip",
-                str(local_ip),
-                retain=True,
-            )
+            await self._publish_state(client, f"{prefix}/{serial}/ha/local_ip", str(local_ip))
 
         # Fan timer remaining (calculate from fan_timer_timeout)
         fan_timeout = device_values.get("fan_timer_timeout", 0)
@@ -806,34 +770,57 @@ class MqttIntegration(BaseIntegration):
             now_seconds = int(time.time())
             if fan_timeout > now_seconds:
                 fan_minutes_remaining = max(0, (fan_timeout - now_seconds) // 60)
-                await client.publish(
-                    f"{prefix}/{serial}/ha/fan_timer_remaining",
-                    str(fan_minutes_remaining),
-                    retain=True,
+                await self._publish_state(
+                    client, f"{prefix}/{serial}/ha/fan_timer_remaining", str(fan_minutes_remaining)
                 )
             else:
                 # Timer expired or not active
-                await client.publish(
-                    f"{prefix}/{serial}/ha/fan_timer_remaining",
-                    "0",
-                    retain=True,
-                )
+                await self._publish_state(client, f"{prefix}/{serial}/ha/fan_timer_remaining", "0")
         else:
-            await client.publish(
-                f"{prefix}/{serial}/ha/fan_timer_remaining",
-                "0",
-                retain=True,
-            )
+            await self._publish_state(client, f"{prefix}/{serial}/ha/fan_timer_remaining", "0")
 
         # Fan duration preference (with default of 60 minutes)
         fan_duration = device_values.get("fan_timer_duration_minutes", 60)
-        await client.publish(
-            f"{prefix}/{serial}/ha/fan_duration",
-            str(fan_duration),
-            retain=True,
-        )
+        await self._publish_state(client, f"{prefix}/{serial}/ha/fan_duration", str(fan_duration))
 
         logger.debug(f"Published HA state for {serial}")
+
+    async def _publish_outdoor_temperature(self, client: aiomqtt.Client) -> None:
+        """Publish the outdoor temperature from the weather service for all devices.
+
+        Nothing is published while no location is known yet.
+        """
+        if not self._weather_service:
+            return
+        try:
+            temp_c = await self._weather_service.get_outdoor_temperature_c()
+        except Exception as e:
+            logger.error(f"Failed to get outdoor temperature: {e}")
+            return
+        if temp_c is None:
+            logger.debug("No outdoor temperature available yet, not publishing")
+            return
+
+        for serial in self._state_service.get_all_serials():
+            await client.publish(
+                f"{self._topic_prefix}/{serial}/ha/outdoor_temperature",
+                str(temp_c),
+                retain=True,
+            )
+
+    async def _run_outdoor_temperature_loop(self) -> None:
+        """Refresh the outdoor temperature sensor on the weather cache cadence."""
+        interval = max(settings.weather_cache_ttl_seconds, 60.0)
+        while self.enabled:
+            try:
+                await asyncio.sleep(interval)
+                client = self._active_client
+                if client is not None and self._connected:
+                    await self._publish_outdoor_temperature(client)
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.error(f"Outdoor temperature refresh failed: {e}")
 
     async def on_device_connected(self, serial: str) -> None:
         """Handle device connected - publish availability."""

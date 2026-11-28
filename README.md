@@ -133,6 +133,7 @@ To enable MQTT integration for Home Assistant:
 | `MQTT_TLS` | `false` | Connect to the broker over TLS (usually with `MQTT_PORT=8883`) |
 | `MQTT_USER` | - | MQTT username (optional) |
 | `MQTT_PASSWORD` | - | MQTT password (optional) |
+| `MQTT_USER_FILE`, `MQTT_PASSWORD_FILE` | - | Read the MQTT username or password from a file instead, e.g. a Docker secret at `/run/secrets/mqtt_password` |
 | `MQTT_TOPIC_PREFIX` | `nolongerevil` | Prefix for MQTT topics |
 | `MQTT_DISCOVERY_PREFIX` | `homeassistant` | Home Assistant discovery prefix |
 
@@ -146,6 +147,7 @@ On first start the server logs a one-time setup link and QR code (`docker compos
 |----------|---------|-------------|
 | `CONTROL_AUTH` | `false` | Require a login for the control panel and control API |
 | `CONTROL_PASSWORD` | - | Set the password at startup instead of using the setup link; also resets a forgotten one |
+| `CONTROL_PASSWORD_FILE` | - | Read `CONTROL_PASSWORD` from a file instead, e.g. a Docker secret |
 | `CONTROL_TRUSTED_INGRESS_IP` | `172.30.32.2` | Home Assistant ingress proxy; inside the add-on its requests skip the login |
 
 Without HTTPS the password is sent unencrypted when you sign in, so use it on a trusted network or behind an HTTPS reverse proxy.

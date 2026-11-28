@@ -49,3 +49,43 @@ class TestSettings:
         monkeypatch.setenv("MQTT_TLS", "true")
         settings = Settings()
         assert settings.mqtt_broker_url == "mqtts://broker:8883"
+
+
+class TestSecretFiles:
+    """Secrets can be read from *_FILE paths (Docker secrets)."""
+
+    def test_mqtt_password_from_file(self, tmp_path, monkeypatch):
+        secret = tmp_path / "mqtt_password"
+        secret.write_text("s3cret\n")
+        monkeypatch.setenv("MQTT_PASSWORD_FILE", str(secret))
+        assert Settings().mqtt_password == "s3cret"
+
+    def test_control_password_and_user_from_file(self, tmp_path):
+        user = tmp_path / "user"
+        user.write_text("nest")
+        pw = tmp_path / "pw"
+        pw.write_text("pa ss\r\n")
+        settings = Settings(mqtt_user_file=str(user), control_password_file=str(pw))
+        assert settings.mqtt_user == "nest"
+        assert settings.control_password == "pa ss"
+
+    def test_plain_value_still_works(self, monkeypatch):
+        monkeypatch.setenv("MQTT_PASSWORD", "plain")
+        assert Settings().mqtt_password == "plain"
+
+    def test_both_set_is_an_error(self, tmp_path, monkeypatch):
+        import pytest
+
+        secret = tmp_path / "pw"
+        secret.write_text("x")
+        monkeypatch.setenv("MQTT_PASSWORD", "plain")
+        monkeypatch.setenv("MQTT_PASSWORD_FILE", str(secret))
+        with pytest.raises(ValueError, match="both set"):
+            Settings()
+
+    def test_missing_file_is_an_error(self, tmp_path, monkeypatch):
+        import pytest
+
+        monkeypatch.setenv("MQTT_PASSWORD_FILE", str(tmp_path / "nope"))
+        with pytest.raises(ValueError, match="Cannot read"):
+            Settings()

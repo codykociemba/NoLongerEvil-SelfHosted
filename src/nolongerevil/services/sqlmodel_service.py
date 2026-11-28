@@ -425,6 +425,15 @@ class SQLModelService(AbstractDeviceStateManager):
             model = result.scalar_one_or_none()
             return model_to_weather_data(model) if model else None
 
+    async def get_latest_cached_weather(self) -> WeatherData | None:
+        """Get the most recently fetched cached weather data, for any location."""
+        async with self._session_maker() as session:
+            result = await session.execute(
+                select(WeatherDataModel).order_by(WeatherDataModel.fetchedAt.desc()).limit(1)
+            )
+            model = result.scalar_one_or_none()
+            return model_to_weather_data(model) if model else None
+
     async def cache_weather(self, weather: WeatherData) -> None:
         """Cache weather data.
 
