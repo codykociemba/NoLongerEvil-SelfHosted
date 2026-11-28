@@ -1037,13 +1037,11 @@
 
     function circleTemp(entry, scale) {
       if (entry['temp-min'] != null && entry['temp-max'] != null) {
-        const lo = scale === 'F' ? Math.round(c2f(entry['temp-min'])) : Math.round(entry['temp-min']);
-        const hi = scale === 'F' ? Math.round(c2f(entry['temp-max'])) : Math.round(entry['temp-max']);
-        return '<span style="opacity:.7">' + lo + '</span><span>' + hi + '</span>';
+        return '<span style="opacity:.7">' + tempVal(entry['temp-min'], scale) + '</span><span>' + tempVal(entry['temp-max'], scale) + '</span>';
       }
       const t = entry.temp;
       if (t == null) return '--';
-      return scale === 'F' ? Math.round(c2f(t)) : Math.round(t);
+      return tempVal(t, scale);
     }
 
     function modeColor(entry, schedMode) {
