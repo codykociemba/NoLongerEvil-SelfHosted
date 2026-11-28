@@ -64,9 +64,14 @@ def get_device_name(
     if shared_values.get("label"):
         return str(shared_values["label"])
 
-    # Try name field
+    # Try name field. The thermostat sets it to "<placement> <serial>",
+    # so drop a trailing serial and keep only the placement.
     if shared_values.get("name"):
-        return str(shared_values["name"])
+        name = str(shared_values["name"]).strip()
+        if serial and name.upper().endswith(serial.upper()):
+            name = name[: -len(serial)].rstrip()
+        if name:
+            return name
 
     # Try where_id (room name) - with lookup
     where_id = device_values.get("where_id")
