@@ -262,6 +262,23 @@ class TestGetDeviceName:
         shared = {"name": "Nest Thermostat"}
         assert get_device_name(device, shared, "SERIAL123") == "Nest Thermostat"
 
+    def test_name_drops_trailing_serial(self):
+        """Test that a serial appended to the name by the thermostat is dropped."""
+        shared = {"name": "Downstairs 02AA01AC331409KF"}
+        assert get_device_name({}, shared, "02AA01AC331409KF") == "Downstairs"
+
+    def test_name_keeps_serial_in_the_middle(self):
+        """Test that only a trailing serial is dropped."""
+        shared = {"name": "02AA01AC331409KF Downstairs"}
+        assert get_device_name({}, shared, "02AA01AC331409KF") == "02AA01AC331409KF Downstairs"
+
+    def test_name_that_is_only_the_serial_falls_through(self):
+        """Test that a name made only of the serial falls back to where_id."""
+        device = {"where_id": "00000000-0000-0000-0000-00010000000a"}
+        shared = {"name": "SERIAL123"}
+        assert get_device_name(device, shared, "SERIAL123") == "Kitchen"
+        assert get_device_name({}, shared, "SERIAL123") == "SERIAL123"
+
     def test_where_id_lookup(self):
         """Test that where_id is looked up correctly."""
         device = {"where_id": "00000000-0000-0000-0000-00010000000a"}
