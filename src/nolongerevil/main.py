@@ -302,7 +302,7 @@ async def run_server() -> None:
 
     # Initialize integration manager
     integration_manager = IntegrationManager(
-        storage, state_service, subscription_manager, device_availability
+        storage, state_service, subscription_manager, device_availability, weather_service
     )
     state_service.set_integration_manager(integration_manager)
     device_availability.set_integration_manager(integration_manager)

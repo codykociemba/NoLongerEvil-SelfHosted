@@ -2,6 +2,7 @@
 
 from datetime import datetime, timedelta
 from typing import Any
+from urllib.parse import quote
 
 import aiohttp
 
@@ -116,6 +117,42 @@ class WeatherService:
 
         return None
 
+    async def get_outdoor_temperature_c(self) -> float | None:
+        """Get the current outdoor temperature for the location the thermostat uses.
+
+        The location is taken from the most recently cached weather response,
+        which is keyed by the thermostat's own query (e.g. "94040,US"). Without
+        such a response no location is known, and None is returned rather than
+        querying the weather API without a location (which would geolocate the
+        server instead of the house).
+
+        Returns:
+            Temperature in Celsius, or None if no location or value is known
+        """
+        cached = await self._storage.get_latest_cached_weather()
+        if not cached:
+            return None
+
+        location = _find_location_key(cached.data)
+        if not location:
+            return None
+
+        data = await self.get_weather(
+            postal_code=cached.postal_code,
+            country=cached.country,
+            query_string=f"query={quote(location, safe=',')}",
+        )
+        if not data:
+            return None
+
+        current = (data.get(location) or {}).get("current") if isinstance(data, dict) else None
+        if not isinstance(current, dict):
+            return None
+        temp_c = current.get("temp_c")
+        if isinstance(temp_c, bool) or not isinstance(temp_c, (int, float)):
+            return None
+        return float(temp_c)
+
     async def _fetch_weather(self, query_string: str | None) -> dict[str, Any] | None:
         """Fetch weather data from Nest weather API.
 
@@ -145,3 +182,13 @@ class WeatherService:
         except aiohttp.ClientError as e:
             logger.error(f"Weather API request failed: {e}")
             return None
+
+
+def _find_location_key(data: dict[str, Any] | None) -> str | None:
+    """Return the location key of a Nest weather response, e.g. "94040,US"."""
+    if not isinstance(data, dict):
+        return None
+    for key, value in data.items():
+        if isinstance(value, dict) and isinstance(value.get("current"), dict):
+            return key
+    return None
