@@ -133,6 +133,93 @@ KNOWN_BUCKET_TYPES = {
     "occupancy",
 }
 
+# Older firmware (e.g. Gen 2 on 4.3.3) talks the v3 transport API. Instead of an
+# "objects" array it sends one top-level key per bucket type, each holding a dict
+# keyed by serial with the fields inline next to the revision metadata:
+#   {"device": {"SERIAL": {"object_revision": 1, "battery_level": 3.9}}}
+# It expects responses in the same shape.
+V3_BUCKET_TYPES = {
+    "device",
+    "shared",
+    "schedule",
+    "structure",
+    "user",
+    "link",
+    "device_alert_dialog",
+}
+V3_META_FIELDS = {
+    "object_revision",
+    "object_timestamp",
+    "base_object_revision",
+    "if_object_revision",
+}
+
+
+def is_v3_request(request: web.Request) -> bool:
+    """Return True when the device called a v3 transport path."""
+    path = getattr(request, "path", "")
+    if not isinstance(path, str):
+        return False
+    return "/v3/" in path or path.endswith("/v3")
+
+
+def parse_v3_buckets(body: dict[str, Any]) -> list[dict[str, Any]] | None:
+    """Convert a v3 bucket body into the objects list used internally.
+
+    Returns None when the body holds no v3 buckets. A bucket dict that carries
+    its own object_key is the named-bucket format, not v3, and is left alone.
+    """
+    objects: list[dict[str, Any]] = []
+    for bucket_type, bucket in body.items():
+        if bucket_type not in V3_BUCKET_TYPES or not isinstance(bucket, dict):
+            continue
+        if "object_key" in bucket:
+            continue
+        for sub_key, fields in bucket.items():
+            if not isinstance(fields, dict):
+                continue
+            obj: dict[str, Any] = {
+                "object_key": f"{bucket_type}.{sub_key}",
+                "object_revision": 0,
+                "object_timestamp": 0,
+            }
+            value: dict[str, Any] = {}
+            for field, field_value in fields.items():
+                if field in V3_META_FIELDS:
+                    obj[field] = field_value
+                else:
+                    value[field] = field_value
+            if value:
+                obj["value"] = value
+            objects.append(obj)
+    return objects or None
+
+
+def format_v3_response(objects: list[dict[str, Any]]) -> dict[str, Any]:
+    """Group formatted objects into the v3 bucket response shape."""
+    buckets: dict[str, dict[str, Any]] = {}
+    for obj in objects:
+        object_key = obj.get("object_key", "")
+        if "." not in object_key:
+            continue
+        bucket_type, sub_key = object_key.split(".", 1)
+        entry: dict[str, Any] = {
+            "object_revision": obj.get("object_revision", 0),
+            "object_timestamp": obj.get("object_timestamp", 0),
+        }
+        value = obj.get("value")
+        if isinstance(value, dict):
+            entry.update(value)
+        buckets.setdefault(bucket_type, {})[sub_key] = entry
+    return buckets
+
+
+def serialize_objects(request: web.Request, objects: list[dict[str, Any]]) -> dict[str, Any]:
+    """Build the response body in the format the device's API version expects."""
+    if is_v3_request(request):
+        return format_v3_response(objects)
+    return {"objects": objects}
+
 
 def parse_subscribe_body(body: dict[str, Any]) -> tuple[str, bool, list[dict[str, Any]]]:
     """Parse subscribe request body supporting both formats.
@@ -161,6 +248,11 @@ def parse_subscribe_body(body: dict[str, Any]) -> tuple[str, bool, list[dict[str
     # Check for objects array first
     if "objects" in body and isinstance(body["objects"], list):
         return session, chunked, body["objects"]
+
+    # v3 bucket format: {"device": {"SERIAL": {...}}, "shared": {"SERIAL": {...}}}
+    v3_objects = parse_v3_buckets(body)
+    if v3_objects:
+        return session, chunked, v3_objects
 
     # Parse named bucket fields
     objects: list[dict[str, Any]] = []
@@ -197,6 +289,11 @@ def parse_put_body(body: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
     # Check for objects array first
     if "objects" in body and isinstance(body["objects"], list):
         return session, body["objects"]
+
+    # v3 bucket format: {"device": {"SERIAL": {...}}, "shared": {"SERIAL": {...}}}
+    v3_objects = parse_v3_buckets(body)
+    if v3_objects:
+        return session, v3_objects
 
     # Parse bucket-keyed format
     objects: list[dict[str, Any]] = []
@@ -282,7 +379,7 @@ async def handle_transport_get(request: web.Request) -> web.Response:
     ]
 
     return web.json_response(
-        {"objects": response_objects},
+        serialize_objects(request, response_objects),
         headers=_make_response_headers(),
     )
 
@@ -730,11 +827,11 @@ async def handle_transport_subscribe(request: web.Request) -> web.StreamResponse
                 [format_object_for_response(obj) for obj in outdated_objects], mac_alias
             )
             return web.json_response(
-                {"objects": formatted_objs},
+                serialize_objects(request, formatted_objs),
                 headers=_make_response_headers(),
             )
         return web.json_response(
-            {"objects": []},
+            serialize_objects(request, []),
             headers=_make_response_headers(),
         )
 
@@ -781,7 +878,7 @@ async def handle_transport_subscribe(request: web.Request) -> web.StreamResponse
             [format_object_for_response(obj) for obj in outdated_objects], mac_alias
         )
         logger.debug(f"Sending {len(outdated_objects)} outdated object(s) immediately for {serial}")
-        body_data = json.dumps({"objects": formatted_objs}).encode("utf-8")
+        body_data = json.dumps(serialize_objects(request, formatted_objs)).encode("utf-8")
         await response.write(body_data)
         await response.write_eof()
         return response
@@ -792,7 +889,7 @@ async def handle_transport_subscribe(request: web.Request) -> web.StreamResponse
     if subscription is None:
         # Too many subscriptions - send empty response and close
         logger.warning(f"Too many subscriptions for {serial}")
-        await response.write(json.dumps({"objects": []}).encode("utf-8"))
+        await response.write(json.dumps(serialize_objects(request, [])).encode("utf-8"))
         await response.write_eof()
         return response
 
@@ -817,7 +914,7 @@ async def handle_transport_subscribe(request: web.Request) -> web.StreamResponse
             )
             # Real data arrived - send it to wake the device
             body_bytes = json.dumps(
-                {"objects": objects_to_device_keys(changed_objects, mac_alias)}
+                serialize_objects(request, objects_to_device_keys(changed_objects, mac_alias))
             ).encode("utf-8")
             await response.write(body_bytes)
             data_sent = True
@@ -835,7 +932,9 @@ async def handle_transport_subscribe(request: web.Request) -> web.StreamResponse
                         timeout=INTER_CHUNK_BATCH_TIMEOUT,
                     )
                     body_bytes = json.dumps(
-                        {"objects": objects_to_device_keys(changed_objects, mac_alias)}
+                        serialize_objects(
+                            request, objects_to_device_keys(changed_objects, mac_alias)
+                        )
                     ).encode("utf-8")
                     await response.write(body_bytes)
                     total_bytes += len(body_bytes)
@@ -1040,7 +1139,7 @@ async def handle_transport_put(request: web.Request) -> web.Response:
     # which is the correct mechanism.  Removed 2026-02-09.
 
     return web.json_response(
-        {"objects": objects_to_device_keys(response_objects, mac_alias)},
+        serialize_objects(request, objects_to_device_keys(response_objects, mac_alias)),
         headers=_make_response_headers(),
     )
 
