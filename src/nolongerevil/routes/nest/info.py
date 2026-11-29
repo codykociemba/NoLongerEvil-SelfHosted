@@ -12,7 +12,7 @@ try:
 
     _version = _pkg_version("nolongerevil")
 except Exception:
-    _version = "1.0.1"
+    _version = "1.0.2"
 
 
 async def handle_info(_request: web.Request) -> web.Response:
