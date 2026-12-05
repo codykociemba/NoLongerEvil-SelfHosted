@@ -8,7 +8,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import delete
+from sqlalchemy import delete, func
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -38,6 +38,7 @@ from nolongerevil.models import (
     DeviceShareInviteModel,
     DeviceShareModel,
     EntryKeyModel,
+    HistorySampleModel,
     IntegrationConfigModel,
     LogModel,
     OpenModeOwnerModel,
@@ -1102,6 +1103,84 @@ class SQLModelService(AbstractDeviceStateManager):
         """Get devices shared with a user."""
         shares = await self.get_user_shared_devices(user_id)
         return [{"serial": s.serial, "permissions": [s.permissions.value]} for s in shares]
+
+    # History operations
+
+    async def add_history_sample(self, sample: HistorySampleModel) -> None:
+        """Insert one history sample."""
+        async with self._session_maker() as session:
+            session.add(sample)
+            await session.commit()
+
+    async def get_latest_history_sample(self, serial: str) -> HistorySampleModel | None:
+        """Get the most recent history sample for a device."""
+        async with self._session_maker() as session:
+            result = await session.execute(
+                select(HistorySampleModel)
+                .where(HistorySampleModel.serial == serial)
+                .order_by(col(HistorySampleModel.ts).desc(), col(HistorySampleModel.id).desc())
+                .limit(1)
+            )
+            return result.scalar_one_or_none()
+
+    async def get_history(self, serial: str, from_ms: int, to_ms: int) -> list[HistorySampleModel]:
+        """Get a device's history samples in [from_ms, to_ms], oldest first.
+
+        The latest sample before from_ms is included first when one exists,
+        since history is change-based and that sample is the state in effect
+        at from_ms.
+        """
+        async with self._session_maker() as session:
+            prior = await session.execute(
+                select(HistorySampleModel)
+                .where(HistorySampleModel.serial == serial, HistorySampleModel.ts < from_ms)
+                .order_by(col(HistorySampleModel.ts).desc(), col(HistorySampleModel.id).desc())
+                .limit(1)
+            )
+            in_range = await session.execute(
+                select(HistorySampleModel)
+                .where(
+                    HistorySampleModel.serial == serial,
+                    HistorySampleModel.ts >= from_ms,
+                    HistorySampleModel.ts <= to_ms,
+                )
+                .order_by(col(HistorySampleModel.ts), col(HistorySampleModel.id))
+            )
+            first = prior.scalar_one_or_none()
+            rows = list(in_range.scalars().all())
+            return ([first] if first else []) + rows
+
+    async def prune_history(self, before_ms: int) -> int:
+        """Delete history samples older than before_ms.
+
+        The newest sample older than before_ms is kept for each device: it is
+        the state in effect at the start of the retained window.
+
+        Returns:
+            Number of samples deleted
+        """
+        async with self._session_maker() as session:
+            newest_old = (
+                select(func.max(HistorySampleModel.id))
+                .where(HistorySampleModel.ts < before_ms)
+                .group_by(HistorySampleModel.serial)
+            )
+            result = await session.execute(
+                delete(HistorySampleModel).where(
+                    col(HistorySampleModel.ts) < before_ms,
+                    col(HistorySampleModel.id).not_in(newest_old),
+                )
+            )
+            await session.commit()
+            return result.rowcount or 0
+
+    async def delete_history(self, serial: str) -> None:
+        """Delete all history samples for a device."""
+        async with self._session_maker() as session:
+            await session.execute(
+                delete(HistorySampleModel).where(HistorySampleModel.serial == serial)
+            )
+            await session.commit()
 
 
 def hash_api_key(key: str) -> str:

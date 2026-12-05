@@ -432,6 +432,10 @@ async def handle_delete_device(request: web.Request) -> web.Response:
     # Delete from state service
     deleted_count = await state_service.delete_device(serial)
 
+    history = request.app.get("history_service")
+    if history is not None:
+        await history.forget(serial)
+
     if deleted_count > 0:
         logger.info(f"Deleted {deleted_count} objects for device {serial}")
         return web.json_response(

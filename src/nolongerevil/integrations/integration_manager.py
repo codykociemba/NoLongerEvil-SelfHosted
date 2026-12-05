@@ -57,6 +57,7 @@ class IntegrationManager:
         self._poll_task: asyncio.Task[None] | None = None
         self._running = False
         self._state_callbacks: list = []  # lightweight callbacks for SSE etc.
+        self._availability_callbacks: list = []  # async cb(serial, available)
 
     async def start(self) -> None:
         """Start the integration manager."""
@@ -181,6 +182,20 @@ class IntegrationManager:
         with contextlib.suppress(ValueError):
             self._state_callbacks.remove(callback)
 
+    def add_availability_callback(self, callback) -> None:
+        """Register a callback for device availability changes.
+
+        The callback is awaited as ``callback(serial, available)``.
+        """
+        self._availability_callbacks.append(callback)
+
+    async def _notify_availability(self, serial: str, available: bool) -> None:
+        for cb in self._availability_callbacks:
+            try:
+                await cb(serial, available)
+            except Exception as e:
+                logger.error(f"Availability callback failed: {e}")
+
     async def on_device_state_change(self, change: DeviceStateChange) -> None:
         """Broadcast state change to all integrations.
 
@@ -209,6 +224,7 @@ class IntegrationManager:
                 await integration.on_device_connected(serial)
             except Exception as e:
                 logger.error(f"Integration {key} failed on device connected: {e}")
+        await self._notify_availability(serial, True)
 
     async def on_device_disconnected(self, serial: str) -> None:
         """Broadcast device disconnected to all integrations.
@@ -221,6 +237,7 @@ class IntegrationManager:
                 await integration.on_device_disconnected(serial)
             except Exception as e:
                 logger.error(f"Integration {key} failed on device disconnected: {e}")
+        await self._notify_availability(serial, False)
 
     def get_integration_count(self) -> int:
         """Get number of active integrations."""

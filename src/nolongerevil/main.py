@@ -24,6 +24,7 @@ from nolongerevil.routes.nest import setup_nest_routes
 from nolongerevil.services.control_auth import ControlAuth
 from nolongerevil.services.device_availability import DeviceAvailability
 from nolongerevil.services.device_state_service import DeviceStateService
+from nolongerevil.services.history_service import HistoryService
 from nolongerevil.services.sqlmodel_service import SQLModelService
 from nolongerevil.services.subscription_manager import SubscriptionManager
 from nolongerevil.services.weather_service import WeatherService
@@ -307,6 +308,15 @@ async def run_server() -> None:
     state_service.set_integration_manager(integration_manager)
     device_availability.set_integration_manager(integration_manager)
 
+    history_service: HistoryService | None = None
+    if settings.history_enabled:
+        history_service = HistoryService(
+            storage, state_service, device_availability, settings.history_retention_days
+        )
+        integration_manager.add_state_callback(history_service.on_state_change)
+        integration_manager.add_availability_callback(history_service.on_availability_change)
+        await history_service.start()
+
     # Start background services
     await device_availability.start()
     await integration_manager.start()
@@ -326,6 +336,8 @@ async def run_server() -> None:
         storage,
     )
     control_app["integration_manager"] = integration_manager
+    if history_service:
+        control_app["history_service"] = history_service
 
     # Get SSL context
     ssl_context = get_ssl_context()
@@ -374,6 +386,8 @@ async def run_server() -> None:
     # Graceful shutdown
     logger.info("Starting graceful shutdown...")
 
+    if history_service:
+        await history_service.stop()
     await integration_manager.stop()
     await device_availability.stop()
 

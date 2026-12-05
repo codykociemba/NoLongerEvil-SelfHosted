@@ -116,6 +116,8 @@ For **Docker Compose**, edit the `environment:` block in `docker-compose.yml`. F
 | `SUSPEND_TIME_MAX` | `300` | Device sleep duration before fallback wake (seconds, max 350) |
 | `DEFER_DEVICE_WINDOW` | `15` | Delay before device sends updates after local changes (seconds) |
 | `SQLITE3_DB_PATH` | `./data/database.sqlite` | Database file path |
+| `HISTORY_ENABLED` | `true` | Record each thermostat's temperature and HVAC history (`GET /api/history`) |
+| `HISTORY_RETENTION_DAYS` | `10` | Days of history to keep |
 | `DEBUG_LOGGING` | `false` | Enable detailed request/response logging |
 | `DEBUG_LOGS_DIR` | `./data/debug-logs` | Directory for debug log files |
 | `STORE_DEVICE_LOGS` | `false` | Store uploaded device logs to disk |
@@ -177,11 +179,36 @@ These endpoints are for dashboards and automation:
 | `/command` | POST | Send commands to thermostat |
 | `/status` | GET | Get device status |
 | `/api/devices` | GET | List all devices |
+| `/api/history` | GET | Temperature and HVAC history for a device |
 | `/api/stats` | GET | Server statistics |
 | `/api/scan-network` | POST | Scan local /24 subnet for Nest devices |
 | `/api/configure-nest` | POST | Point a discovered Nest device at this server |
 | `/notify-device` | POST | Force notification to subscribers |
 | `/health` | GET | Health check |
+
+#### History
+
+`GET /api/history?serial=YOUR_SERIAL&from=<ms>&to=<ms>` returns the device's
+recorded history between two Unix-epoch-millisecond timestamps (defaults: the
+last 24 hours). History is change-based: a sample is stored only when a
+tracked value changes, and each sample holds until the next one. The first
+sample is the one in effect at `from`, so it may predate it. Temperatures are
+Celsius; `heating` folds every heat stage (including aux, emergency and alt
+heat) and `cooling` every cool stage. `available: false` marks time the device
+was offline or the server was stopped.
+
+```json
+{
+  "serial": "YOUR_SERIAL", "from": 1733300000000, "to": 1733386400000,
+  "retention_days": 10,
+  "samples": [
+    {"ts": 1733299100000, "available": true, "current_temperature": 20.4,
+     "target_temperature": 21.0, "target_temperature_low": null,
+     "target_temperature_high": null, "humidity": 44, "mode": "heat",
+     "heating": true, "cooling": false, "fan": false, "away": false}
+  ]
+}
+```
 
 #### Command Examples
 

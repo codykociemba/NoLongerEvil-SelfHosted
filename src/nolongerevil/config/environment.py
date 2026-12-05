@@ -109,6 +109,18 @@ class Settings(BaseSettings):
         "When False, any device can PUT and subscribe without pairing.",
     )
 
+    # History configuration
+    history_enabled: bool = Field(
+        default=True,
+        description="Record a change-based history of each thermostat's temperatures and "
+        "HVAC activity, served at GET /api/history",
+    )
+    history_retention_days: int = Field(
+        default=10,
+        ge=1,
+        description="Days of history to keep; older samples are pruned hourly",
+    )
+
     # Debug configuration
     debug_logging: bool = Field(
         default=False,
