@@ -138,11 +138,14 @@ To enable MQTT integration for Home Assistant:
 | `MQTT_DISCOVERY_PREFIX` | `homeassistant` | Home Assistant discovery prefix |
 | `MQTT_OUTDOOR_TEMPERATURE_TOPIC` | - | Topic of a local outdoor temperature sensor (optional, see below) |
 | `MQTT_OUTDOOR_TEMPERATURE_UNIT` | `C` | Unit the sensor reports in, `C` or `F` |
-| `OUTDOOR_TEMPERATURE_MAX_AGE_SECONDS` | `1800` | How long a sensor reading is used before falling back to the weather service |
+| `MQTT_OUTDOOR_HUMIDITY_TOPIC` | - | Topic of a local outdoor relative humidity sensor, in percent (optional) |
+| `OUTDOOR_SENSOR_MAX_AGE_SECONDS` | `1800` | How long a sensor reading is used before falling back to the weather service |
 
-#### Local outdoor temperature sensor
+#### Local outdoor sensors
 
-By default the outdoor temperature comes from the weather service. If you have your own outdoor sensor, set `MQTT_OUTDOOR_TEMPERATURE_TOPIC` to a topic where it publishes a bare number, e.g. `12.5`. While its latest reading is newer than `OUTDOOR_TEMPERATURE_MAX_AGE_SECONDS`, it replaces the weather service's current temperature, both in the weather sent to the thermostat and in the Home Assistant outdoor temperature sensor. The forecast and other conditions still come from the weather service. If the sensor stops reporting, or publishes something that isn't a number (such as Home Assistant's `unavailable`), the weather service's temperature is used again. MQTT wildcards (`+`, `#`) work in the topic.
+By default the outdoor temperature comes from the weather service. If you have your own outdoor sensor, set `MQTT_OUTDOOR_TEMPERATURE_TOPIC` to a topic where it publishes a bare number, e.g. `12.5`. While its latest reading is newer than `OUTDOOR_SENSOR_MAX_AGE_SECONDS`, it replaces the weather service's current temperature, both in the weather sent to the thermostat and in the Home Assistant outdoor temperature sensor. The forecast and other conditions still come from the weather service. If the sensor stops reporting, or publishes something that isn't a number (such as Home Assistant's `unavailable`), the weather service's temperature is used again. MQTT wildcards (`+`, `#`) work in the topic.
+
+`MQTT_OUTDOOR_HUMIDITY_TOPIC` works the same way for the outdoor relative humidity (a number from 0 to 100), which replaces the weather service's current humidity in the weather sent to the thermostat. Either sensor can be used without the other.
 
 To feed it from a Home Assistant sensor, publish its state from an automation:
 
@@ -157,6 +160,16 @@ automation:
         data:
           topic: home/outdoor/temperature
           payload: "{{ states('sensor.outdoor_temperature') }}"
+          retain: true
+  - alias: Outdoor humidity to NoLongerEvil
+    triggers:
+      - trigger: state
+        entity_id: sensor.outdoor_humidity
+    actions:
+      - action: mqtt.publish
+        data:
+          topic: home/outdoor/humidity
+          payload: "{{ states('sensor.outdoor_humidity') }}"
           retain: true
 ```
 

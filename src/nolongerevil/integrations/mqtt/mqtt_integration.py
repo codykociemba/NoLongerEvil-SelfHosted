@@ -52,6 +52,7 @@ from nolongerevil.integrations.mqtt.helpers import (
     is_eco_active,
     is_fan_running,
     nest_mode_to_ha,
+    parse_outdoor_humidity,
     parse_outdoor_temperature,
 )
 from nolongerevil.integrations.mqtt.home_assistant_discovery import (
@@ -126,6 +127,7 @@ class MqttIntegration(BaseIntegration):
             "outdoorTemperatureTopic"
         )
         self._outdoor_temperature_unit: str = self.get_config_value("outdoorTemperatureUnit", "C")
+        self._outdoor_humidity_topic: str | None = self.get_config_value("outdoorHumidityTopic")
 
     async def initialize(self) -> None:
         """Initialize the MQTT connection."""
@@ -225,9 +227,15 @@ class MqttIntegration(BaseIntegration):
         for topic in self._command_subscriptions():
             await client.subscribe(topic)
             logger.debug(f"Subscribed to {topic}")
-        if self._outdoor_temperature_topic and self._weather_service:
-            await client.subscribe(self._outdoor_temperature_topic)
-            logger.info(f"Using local outdoor temperature from {self._outdoor_temperature_topic}")
+        if self._weather_service:
+            if self._outdoor_temperature_topic:
+                await client.subscribe(self._outdoor_temperature_topic)
+                logger.info(
+                    f"Using local outdoor temperature from {self._outdoor_temperature_topic}"
+                )
+            if self._outdoor_humidity_topic:
+                await client.subscribe(self._outdoor_humidity_topic)
+                logger.info(f"Using local outdoor humidity from {self._outdoor_humidity_topic}")
 
     def _command_subscriptions(self) -> list[str]:
         """Return the command topic filters to subscribe to.
@@ -264,6 +272,9 @@ class MqttIntegration(BaseIntegration):
             self._outdoor_temperature_topic
         ):
             await self._handle_outdoor_temperature(client, payload)
+            return
+        if self._outdoor_humidity_topic and message.topic.matches(self._outdoor_humidity_topic):
+            self._handle_outdoor_humidity(payload)
             return
 
         if not topic.endswith("/set"):
@@ -838,6 +849,20 @@ class MqttIntegration(BaseIntegration):
         self._weather_service.set_local_outdoor_temperature(temp_c)
         if self._ha_discovery:
             await self._publish_outdoor_temperature(client)
+
+    def _handle_outdoor_humidity(self, payload: str) -> None:
+        """Take a reading from the local outdoor humidity topic.
+
+        It only feeds the weather sent to thermostats; there is no outdoor
+        humidity sensor in Home Assistant to update. An unusable payload drops
+        the previous reading, as for the temperature.
+        """
+        if not self._weather_service:
+            return
+        humidity = parse_outdoor_humidity(payload)
+        if humidity is None:
+            logger.debug(f"Ignoring outdoor humidity payload {payload!r}")
+        self._weather_service.set_local_outdoor_humidity(humidity)
 
     async def _run_outdoor_temperature_loop(self) -> None:
         """Refresh the outdoor temperature sensor on the weather cache cadence."""

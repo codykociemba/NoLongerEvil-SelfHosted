@@ -1,4 +1,4 @@
-"""Tests for using a local outdoor temperature sensor over MQTT (issue #70)."""
+"""Tests for using local outdoor temperature and humidity sensors over MQTT (issue #70)."""
 
 from datetime import datetime, timedelta
 from typing import Any
@@ -10,13 +10,14 @@ from pydantic import ValidationError
 
 from nolongerevil.config import settings
 from nolongerevil.config.environment import Settings
-from nolongerevil.integrations.mqtt.helpers import parse_outdoor_temperature
+from nolongerevil.integrations.mqtt.helpers import parse_outdoor_humidity, parse_outdoor_temperature
 from nolongerevil.integrations.mqtt.mqtt_integration import MqttIntegration
 from nolongerevil.lib.types import IntegrationConfig, WeatherData
 from nolongerevil.services.weather_service import WeatherService
 
 SERIAL = "02AA01AB471205C0"
 SENSOR_TOPIC = "home/outdoor/temperature"
+HUMIDITY_TOPIC = "home/outdoor/humidity"
 HA_TOPIC = f"nolongerevil/{SERIAL}/ha/outdoor_temperature"
 LOCATION = "94040,US"
 
@@ -24,7 +25,12 @@ LOCATION = "94040,US"
 def weather_payload(temp_c: float, temp_f: float) -> dict[str, Any]:
     return {
         LOCATION: {
-            "current": {"temp_c": temp_c, "temp_f": temp_f, "condition": "Sunny"},
+            "current": {
+                "temp_c": temp_c,
+                "temp_f": temp_f,
+                "humidity": 40,
+                "condition": "Sunny",
+            },
             "forecast": {"daily": [{"temp_high_c": 21.1}]},
         }
     }
@@ -51,11 +57,16 @@ def make_weather_service(data: dict[str, Any] | None = None) -> WeatherService:
 
 
 def make_integration(
-    weather: WeatherService | None, topic: str | None = SENSOR_TOPIC, unit: str | None = None
+    weather: WeatherService | None,
+    topic: str | None = SENSOR_TOPIC,
+    unit: str | None = None,
+    humidity_topic: str | None = HUMIDITY_TOPIC,
 ) -> MqttIntegration:
     config: dict[str, Any] = {"topicPrefix": "nolongerevil", "homeAssistantDiscovery": True}
     if topic:
         config["outdoorTemperatureTopic"] = topic
+    if humidity_topic:
+        config["outdoorHumidityTopic"] = humidity_topic
     if unit:
         config["outdoorTemperatureUnit"] = unit
     now = datetime.now()
@@ -106,6 +117,17 @@ class TestParseOutdoorTemperature:
         assert parse_outdoor_temperature("85", "F") == pytest.approx(29.444, abs=0.001)
 
 
+class TestParseOutdoorHumidity:
+    def test_number(self) -> None:
+        assert parse_outdoor_humidity("63.4") == 63.4
+        assert parse_outdoor_humidity("0") == 0.0
+        assert parse_outdoor_humidity("100") == 100.0
+
+    @pytest.mark.parametrize("payload", ["unavailable", "", "nan", "-1", "100.5", "inf"])
+    def test_unusable_payloads(self, payload: str) -> None:
+        assert parse_outdoor_humidity(payload) is None
+
+
 class TestWeatherServiceOverride:
     async def test_fresh_reading_replaces_current_temperature(self) -> None:
         weather = make_weather_service(weather_payload(15.0, 59.0))
@@ -117,6 +139,7 @@ class TestWeatherServiceOverride:
         current = data[LOCATION]["current"]
         assert current["temp_c"] == 10.0
         assert current["temp_f"] == 50.0
+        assert current["humidity"] == 40  # no local humidity: the weather service's
         assert current["condition"] == "Sunny"
         assert data[LOCATION]["forecast"] == {"daily": [{"temp_high_c": 21.1}]}
 
@@ -142,7 +165,7 @@ class TestWeatherServiceOverride:
         weather = make_weather_service(weather_payload(15.0, 59.0))
         with patch("nolongerevil.services.weather_service.time.monotonic", return_value=1000.0):
             weather.set_local_outdoor_temperature(10.0)
-        later = 1000.0 + settings.outdoor_temperature_max_age_seconds + 1
+        later = 1000.0 + settings.outdoor_sensor_max_age_seconds + 1
         with patch("nolongerevil.services.weather_service.time.monotonic", return_value=later):
             data = await weather.get_weather()
             assert weather.get_local_outdoor_temperature_c() is None
@@ -177,6 +200,71 @@ class TestWeatherServiceOverride:
 
         assert await weather.get_outdoor_temperature_c() == 7.25
         weather._storage.get_latest_cached_weather.assert_not_awaited()
+
+
+class TestHumidityOverride:
+    async def test_fresh_humidity_replaces_current_humidity(self) -> None:
+        weather = make_weather_service(weather_payload(15.0, 59.0))
+        weather.set_local_outdoor_humidity(72.6)
+
+        data = await weather.get_weather()
+
+        assert data is not None
+        current = data[LOCATION]["current"]
+        assert current["humidity"] == 73
+        assert current["temp_c"] == 15.0  # temperature untouched
+
+    async def test_humidity_and_temperature_together(self) -> None:
+        weather = make_weather_service(weather_payload(15.0, 59.0))
+        weather.set_local_outdoor_temperature(10.0)
+        weather.set_local_outdoor_humidity(55)
+
+        data = await weather.get_weather()
+
+        assert data is not None
+        assert data[LOCATION]["current"]["temp_c"] == 10.0
+        assert data[LOCATION]["current"]["humidity"] == 55
+
+    async def test_stale_humidity_falls_back(self) -> None:
+        weather = make_weather_service(weather_payload(15.0, 59.0))
+        with patch("nolongerevil.services.weather_service.time.monotonic", return_value=1000.0):
+            weather.set_local_outdoor_humidity(90)
+        later = 1000.0 + settings.outdoor_sensor_max_age_seconds + 1
+        with patch("nolongerevil.services.weather_service.time.monotonic", return_value=later):
+            data = await weather.get_weather()
+
+        assert data is not None
+        assert data[LOCATION]["current"]["humidity"] == 40
+
+    async def test_humidity_message(self) -> None:
+        weather = make_weather_service(weather_payload(15.0, 59.0))
+        integration = make_integration(weather)
+        client = AsyncMock()
+
+        await integration._handle_message(client, message(HUMIDITY_TOPIC, b"81"))
+
+        assert weather.get_local_outdoor_humidity() == 81.0
+        assert weather.get_local_outdoor_temperature_c() is None
+        client.publish.assert_not_awaited()
+
+    async def test_unavailable_humidity_drops_reading(self) -> None:
+        weather = make_weather_service()
+        integration = make_integration(weather)
+        await integration._handle_message(AsyncMock(), message(HUMIDITY_TOPIC, b"81"))
+
+        await integration._handle_message(AsyncMock(), message(HUMIDITY_TOPIC, b"unavailable"))
+
+        assert weather.get_local_outdoor_humidity() is None
+
+    async def test_subscribes_to_humidity_topic_alone(self) -> None:
+        integration = make_integration(make_weather_service(), topic=None)
+        client = AsyncMock()
+
+        await integration._subscribe_to_commands(client)
+
+        topics = [c.args[0] for c in client.subscribe.await_args_list]
+        assert HUMIDITY_TOPIC in topics
+        assert SENSOR_TOPIC not in topics
 
 
 class TestMqttIntegration:
@@ -240,9 +328,10 @@ class TestMqttIntegration:
 class TestSettings:
     def test_defaults(self) -> None:
         s = Settings()
+        assert s.mqtt_outdoor_humidity_topic is None
         assert s.mqtt_outdoor_temperature_topic is None
         assert s.mqtt_outdoor_temperature_unit == "C"
-        assert s.outdoor_temperature_max_age_seconds == 1800
+        assert s.outdoor_sensor_max_age_seconds == 1800
 
     def test_env(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("MQTT_OUTDOOR_TEMPERATURE_TOPIC", SENSOR_TOPIC)

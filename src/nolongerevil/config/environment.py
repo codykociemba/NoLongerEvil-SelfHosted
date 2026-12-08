@@ -174,12 +174,19 @@ class Settings(BaseSettings):
         default="C",
         description="Unit of the readings on MQTT_OUTDOOR_TEMPERATURE_TOPIC (C or F)",
     )
-    outdoor_temperature_max_age_seconds: int = Field(
+    mqtt_outdoor_humidity_topic: str | None = Field(
+        default=None,
+        description=(
+            "MQTT topic of a local outdoor relative humidity sensor (percent). While "
+            "it reports, its reading replaces the weather service's current humidity."
+        ),
+    )
+    outdoor_sensor_max_age_seconds: int = Field(
         default=1800,
         gt=0,
         description=(
-            "How long a local outdoor temperature reading is used after it "
-            "arrives; after that the weather service's temperature is used again"
+            "How long a local outdoor sensor reading is used after it arrives; "
+            "after that the weather service's value is used again"
         ),
     )
 

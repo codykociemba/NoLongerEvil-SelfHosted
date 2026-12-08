@@ -328,7 +328,8 @@ async def handle_mqtt_config(request: web.Request) -> web.Response:
             "discoveryPrefix": "homeassistant",
             "homeAssistantDiscovery": true,
             "outdoorTemperatureTopic": "home/outdoor/temperature",  # Optional
-            "outdoorTemperatureUnit": "C"  # Optional, C or F
+            "outdoorTemperatureUnit": "C",  # Optional, C or F
+            "outdoorHumidityTopic": "home/outdoor/humidity"  # Optional
         }
 
     Returns:
@@ -363,6 +364,7 @@ async def handle_mqtt_config(request: web.Request) -> web.Response:
         "homeAssistantDiscovery": body.get("homeAssistantDiscovery", True),
         "outdoorTemperatureTopic": body.get("outdoorTemperatureTopic"),
         "outdoorTemperatureUnit": body.get("outdoorTemperatureUnit"),
+        "outdoorHumidityTopic": body.get("outdoorHumidityTopic"),
     }
 
     unit = mqtt_config["outdoorTemperatureUnit"]

@@ -124,6 +124,21 @@ def parse_outdoor_temperature(payload: str, unit: str = "C") -> float | None:
     return temp_c
 
 
+def parse_outdoor_humidity(payload: str) -> float | None:
+    """Parse a local outdoor humidity sensor's MQTT payload (percent).
+
+    Same rules as parse_outdoor_temperature: a bare number, else None. Values
+    outside 0-100 are not a relative humidity and give None.
+    """
+    try:
+        value = float(payload.strip())
+    except ValueError:
+        return None
+    if not 0.0 <= value <= 100.0:  # also rejects NaN
+        return None
+    return value
+
+
 def nest_mode_to_ha(nest_mode: str | NestMode | None) -> HaMode:
     """Convert Nest mode to Home Assistant mode.
 
