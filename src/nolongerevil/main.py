@@ -77,6 +77,12 @@ async def initialize_mqtt_config(storage: SQLModelService) -> None:
         "homeAssistantDiscovery": True,
     }
 
+    if settings.mqtt_outdoor_temperature_topic:
+        mqtt_config["outdoorTemperatureTopic"] = settings.mqtt_outdoor_temperature_topic
+        mqtt_config["outdoorTemperatureUnit"] = settings.mqtt_outdoor_temperature_unit
+    if settings.mqtt_outdoor_humidity_topic:
+        mqtt_config["outdoorHumidityTopic"] = settings.mqtt_outdoor_humidity_topic
+
     # Add credentials if provided
     if settings.mqtt_user:
         mqtt_config["username"] = settings.mqtt_user

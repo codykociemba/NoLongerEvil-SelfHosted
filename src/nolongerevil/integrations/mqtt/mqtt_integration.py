@@ -51,7 +51,11 @@ from nolongerevil.integrations.mqtt.helpers import (
     is_device_away,
     is_eco_active,
     is_fan_running,
+    is_own_topic,
     nest_mode_to_ha,
+    outdoor_topic_problem,
+    parse_outdoor_humidity,
+    parse_outdoor_temperature,
 )
 from nolongerevil.integrations.mqtt.home_assistant_discovery import (
     get_all_discovery_configs,
@@ -105,6 +109,7 @@ class MqttIntegration(BaseIntegration):
         self._availability_checker = availability_checker
         self._weather_service = weather_service
         self._weather_task: asyncio.Task[None] | None = None
+        self._outdoor_expiry_task: asyncio.Task[None] | None = None
         self._client: aiomqtt.Client | None = None
         self._active_client: aiomqtt.Client | None = None
         self._listener_task: asyncio.Task[None] | None = None
@@ -120,6 +125,34 @@ class MqttIntegration(BaseIntegration):
         self._password = self.get_config_value("password")
         self._ha_discovery = self.get_config_value("homeAssistantDiscovery", False)
         self._publish_raw = self.get_config_value("publishRaw", True)
+        # Optional local outdoor sensor; its readings go to the weather service.
+        self._outdoor_temperature_topic = self._sensor_topic("outdoorTemperatureTopic")
+        self._outdoor_temperature_unit: str = self.get_config_value("outdoorTemperatureUnit", "C")
+        self._outdoor_humidity_topic = self._sensor_topic("outdoorHumidityTopic")
+        # Serials whose retained outdoor temperature may be a local sensor
+        # reading. Mirrors the retained "local" markers on the broker (see
+        # _outdoor_source_topic), which also restore it after a restart, even
+        # if the sensor has been unconfigured since.
+        self._local_outdoor_retained: set[str] = set()
+        # Serializes outdoor temperature publishes (sensor messages, the periodic
+        # refresh, expiry and marker handling), so a slow one can't overwrite a
+        # newer one.
+        self._outdoor_publish_lock = asyncio.Lock()
+
+    def _sensor_topic(self, key: str) -> str | None:
+        """Return a configured local sensor topic filter, or None if unset or unusable.
+
+        An unusable filter is logged and ignored, so it can't stop the listener
+        from handling thermostat commands.
+        """
+        topic_filter: str | None = self.get_config_value(key)
+        if not topic_filter:
+            return None
+        problem = outdoor_topic_problem(topic_filter, self._topic_prefix)
+        if problem:
+            logger.error(f"Ignoring {key}: {problem}")
+            return None
+        return topic_filter
 
     async def initialize(self) -> None:
         """Initialize the MQTT connection."""
@@ -136,11 +169,13 @@ class MqttIntegration(BaseIntegration):
         """Shutdown the MQTT connection."""
         self._connected = False
 
-        if self._weather_task:
-            self._weather_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._weather_task
-            self._weather_task = None
+        for task in (self._weather_task, self._outdoor_expiry_task):
+            if task:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+        self._weather_task = None
+        self._outdoor_expiry_task = None
 
         if self._listener_task:
             self._listener_task.cancel()
@@ -184,6 +219,9 @@ class MqttIntegration(BaseIntegration):
                     self._connected = True
                     self._last_discovery.clear()  # broker may have lost retained configs
                     self._last_state.clear()
+                    # The broker may have lost the retained markers too; any it
+                    # kept are delivered again on subscribe.
+                    self._local_outdoor_retained.clear()
                     logger.info("MQTT connected")
 
                     # Subscribe to command topics
@@ -215,10 +253,31 @@ class MqttIntegration(BaseIntegration):
                 break
 
     async def _subscribe_to_commands(self, client: aiomqtt.Client) -> None:
-        """Subscribe to command topics."""
+        """Subscribe to command topics, and to the local outdoor sensor if set."""
         for topic in self._command_subscriptions():
             await client.subscribe(topic)
             logger.debug(f"Subscribed to {topic}")
+        if self._weather_service:
+            for what, sensor_topic in (
+                ("temperature", self._outdoor_temperature_topic),
+                ("humidity", self._outdoor_humidity_topic),
+            ):
+                if not sensor_topic:
+                    continue
+                # Optional: a failure here must not stop command handling.
+                try:
+                    await client.subscribe(sensor_topic)
+                except (aiomqtt.MqttError, ValueError) as e:
+                    logger.error(f"Could not subscribe to outdoor {what} topic {sensor_topic}: {e}")
+                    continue
+                logger.info(f"Using local outdoor {what} from {sensor_topic}")
+            if self._ha_discovery:
+                # Always, sensor configured or not: a local reading retained by
+                # an earlier run must be cleared once it can't be renewed.
+                try:
+                    await client.subscribe(self._outdoor_source_topic("+"))
+                except (aiomqtt.MqttError, ValueError) as e:
+                    logger.error(f"Could not subscribe to outdoor temperature markers: {e}")
 
     def _command_subscriptions(self) -> list[str]:
         """Return the command topic filters to subscribe to.
@@ -250,6 +309,25 @@ class MqttIntegration(BaseIntegration):
             payload = str(raw_payload)
         else:
             payload = ""
+
+        if self._ha_discovery and self._weather_service:
+            serial = self._outdoor_source_serial(topic)
+            if serial is not None:
+                await self._handle_outdoor_source(client, serial, payload)
+                return
+
+        # Never take a sensor reading from our own namespace: a filter such as
+        # "+/+/ha/outdoor_temperature" would otherwise feed the server's own
+        # published temperature back to it, renewing it forever.
+        if not is_own_topic(topic, self._topic_prefix):
+            if self._outdoor_temperature_topic and message.topic.matches(
+                self._outdoor_temperature_topic
+            ):
+                await self._handle_outdoor_temperature(client, payload)
+                return
+            if self._outdoor_humidity_topic and message.topic.matches(self._outdoor_humidity_topic):
+                self._handle_outdoor_humidity(payload)
+                return
 
         if not topic.endswith("/set"):
             return
@@ -785,11 +863,55 @@ class MqttIntegration(BaseIntegration):
 
         logger.debug(f"Published HA state for {serial}")
 
+    def _outdoor_temperature_topic_for(self, serial: str) -> str:
+        return f"{self._topic_prefix}/{serial}/ha/outdoor_temperature"
+
+    def _outdoor_source_topic(self, serial: str) -> str:
+        """Retained marker: "local" while a device's outdoor temperature may be a local reading."""
+        return f"{self._topic_prefix}/{serial}/ha/outdoor_temperature_source"
+
+    def _outdoor_source_serial(self, topic: str) -> str | None:
+        match = re.match(
+            rf"^{re.escape(self._topic_prefix)}/([^/]+)/ha/outdoor_temperature_source$", topic
+        )
+        return match.group(1) if match else None
+
+    async def _handle_outdoor_source(
+        self, client: aiomqtt.Client, serial: str, payload: str
+    ) -> None:
+        """Track a retained local-reading marker, e.g. one left by an earlier run.
+
+        If there is no current local reading to back it, republish now: that
+        replaces the old reading with the weather service's value, or with
+        unknown when there is none.
+        """
+        if payload != "local":
+            self._local_outdoor_retained.discard(serial)
+            return
+        self._local_outdoor_retained.add(serial)
+        if (
+            self._weather_service
+            and self._weather_service.get_local_outdoor_temperature_c() is None
+        ):
+            await self._publish_outdoor_temperature(client)
+
     async def _publish_outdoor_temperature(self, client: aiomqtt.Client) -> None:
         """Publish the outdoor temperature from the weather service for all devices.
 
-        Nothing is published while no location is known yet.
+        Nothing is published while no location is known yet, except where the
+        retained value may be a local sensor reading that is no longer current:
+        there it publishes "None" (unknown in Home Assistant), so the old
+        reading doesn't stay on as if it were current.
+
+        A retained "local" marker is set before a local reading is published
+        and removed only after the reading has been replaced, so a failed or
+        partial publish, or a restart, can't leave a local reading behind
+        unmarked.
         """
+        async with self._outdoor_publish_lock:
+            await self._publish_outdoor_temperature_locked(client)
+
+    async def _publish_outdoor_temperature_locked(self, client: aiomqtt.Client) -> None:
         if not self._weather_service:
             return
         try:
@@ -797,16 +919,91 @@ class MqttIntegration(BaseIntegration):
         except Exception as e:
             logger.error(f"Failed to get outdoor temperature: {e}")
             return
+        # A local reading may have arrived while the fallback was looked up; it wins.
+        local = self._weather_service.get_local_outdoor_temperature_c()
+        from_local = local is not None
+        if local is not None:
+            temp_c = local
+
         if temp_c is None:
-            logger.debug("No outdoor temperature available yet, not publishing")
+            if not self._local_outdoor_retained:
+                logger.debug("No outdoor temperature available yet, not publishing")
+                return
+            logger.debug("Local outdoor reading gone and no fallback, publishing unknown")
+            for serial in sorted(self._local_outdoor_retained):
+                await client.publish(
+                    self._outdoor_temperature_topic_for(serial), "None", retain=True
+                )
+                await self._clear_outdoor_source(client, serial)
             return
 
         for serial in self._state_service.get_all_serials():
+            if from_local and serial not in self._local_outdoor_retained:
+                await client.publish(self._outdoor_source_topic(serial), "local", retain=True)
+                self._local_outdoor_retained.add(serial)
             await client.publish(
-                f"{self._topic_prefix}/{serial}/ha/outdoor_temperature",
-                str(temp_c),
-                retain=True,
+                self._outdoor_temperature_topic_for(serial), str(temp_c), retain=True
             )
+            if not from_local and serial in self._local_outdoor_retained:
+                await self._clear_outdoor_source(client, serial)
+
+    async def _clear_outdoor_source(self, client: aiomqtt.Client, serial: str) -> None:
+        """Remove a device's local-reading marker, once its reading has been replaced."""
+        await client.publish(self._outdoor_source_topic(serial), "", retain=True)
+        self._local_outdoor_retained.discard(serial)
+
+    async def _handle_outdoor_temperature(self, client: aiomqtt.Client, payload: str) -> None:
+        """Take a reading from the local outdoor sensor topic.
+
+        A payload that isn't a usable temperature (e.g. "unavailable") drops
+        the previous reading, so the weather service is used again at once
+        instead of after the reading ages out.
+        """
+        if not self._weather_service:
+            return
+        temp_c = parse_outdoor_temperature(payload, self._outdoor_temperature_unit)
+        if temp_c is None:
+            logger.debug(f"Ignoring outdoor temperature payload {payload!r}")
+        self._weather_service.set_local_outdoor_temperature(temp_c)
+        if self._ha_discovery:
+            await self._publish_outdoor_temperature(client)
+            self._schedule_outdoor_expiry_refresh(temp_c is not None)
+
+    def _schedule_outdoor_expiry_refresh(self, have_reading: bool) -> None:
+        """Republish the outdoor temperature once the latest local reading expires.
+
+        Readings expire lazily in the weather service, so without this the Home
+        Assistant sensor would keep the stale reading until the next periodic
+        refresh. Each new reading restarts the timer.
+        """
+        if self._outdoor_expiry_task:
+            self._outdoor_expiry_task.cancel()
+            self._outdoor_expiry_task = None
+        if have_reading:
+            self._outdoor_expiry_task = asyncio.create_task(self._refresh_after_expiry())
+
+    async def _refresh_after_expiry(self) -> None:
+        await asyncio.sleep(settings.outdoor_sensor_max_age_seconds + 1)
+        client = self._active_client
+        if client is not None and self._connected:
+            try:
+                await self._publish_outdoor_temperature(client)
+            except Exception as e:
+                logger.error(f"Outdoor temperature refresh failed: {e}")
+
+    def _handle_outdoor_humidity(self, payload: str) -> None:
+        """Take a reading from the local outdoor humidity topic.
+
+        It only feeds the weather sent to thermostats; there is no outdoor
+        humidity sensor in Home Assistant to update. An unusable payload drops
+        the previous reading, as for the temperature.
+        """
+        if not self._weather_service:
+            return
+        humidity = parse_outdoor_humidity(payload)
+        if humidity is None:
+            logger.debug(f"Ignoring outdoor humidity payload {payload!r}")
+        self._weather_service.set_local_outdoor_humidity(humidity)
 
     async def _run_outdoor_temperature_loop(self) -> None:
         """Refresh the outdoor temperature sensor on the weather cache cadence."""

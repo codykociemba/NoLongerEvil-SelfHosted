@@ -136,6 +136,48 @@ To enable MQTT integration for Home Assistant:
 | `MQTT_USER_FILE`, `MQTT_PASSWORD_FILE` | - | Read the MQTT username or password from a file instead, e.g. a Docker secret at `/run/secrets/mqtt_password` |
 | `MQTT_TOPIC_PREFIX` | `nolongerevil` | Prefix for MQTT topics |
 | `MQTT_DISCOVERY_PREFIX` | `homeassistant` | Home Assistant discovery prefix |
+| `MQTT_OUTDOOR_TEMPERATURE_TOPIC` | - | Topic of a local outdoor temperature sensor (optional, see below) |
+| `MQTT_OUTDOOR_TEMPERATURE_UNIT` | `C` | Unit the sensor reports in, `C` or `F` |
+| `MQTT_OUTDOOR_HUMIDITY_TOPIC` | - | Topic of a local outdoor relative humidity sensor, in percent (optional) |
+| `OUTDOOR_SENSOR_MAX_AGE_SECONDS` | `1800` | How long a sensor reading is used before falling back to the weather service |
+
+#### Local outdoor sensors
+
+By default the outdoor temperature comes from the weather service. If you have your own outdoor sensor, set `MQTT_OUTDOOR_TEMPERATURE_TOPIC` to a topic where it publishes a bare number, e.g. `12.5`. While its latest reading is newer than `OUTDOOR_SENSOR_MAX_AGE_SECONDS`, it replaces the weather service's current temperature, both in the weather sent to the thermostat and in the Home Assistant outdoor temperature sensor. The forecast and other conditions still come from the weather service. If the sensor stops reporting, or publishes something that isn't a number (such as Home Assistant's `unavailable`), the weather service's temperature is used again. MQTT wildcards (`+`, `#`) work in the topic. Messages under the server's own `MQTT_TOPIC_PREFIX` are never taken as sensor readings, so use a topic outside it.
+
+`MQTT_OUTDOOR_HUMIDITY_TOPIC` works the same way for the outdoor relative humidity (a number from 0 to 100), which replaces the weather service's current humidity in the weather sent to the thermostat. Either sensor can be used without the other.
+
+To feed it from a Home Assistant sensor, publish its state from an automation. Publish on every change, and also on a timer shorter than `OUTDOOR_SENSOR_MAX_AGE_SECONDS`: a sensor whose reading stays steady doesn't change state, and without the timer the reading would expire and the weather service would take over again.
+
+```yaml
+automation:
+  - alias: Outdoor temperature to NoLongerEvil
+    triggers:
+      - trigger: state
+        entity_id: sensor.outdoor_temperature
+      - trigger: time_pattern
+        minutes: "/10"
+    actions:
+      - action: mqtt.publish
+        data:
+          topic: home/outdoor/temperature
+          payload: "{{ states('sensor.outdoor_temperature') }}"
+          retain: true
+  - alias: Outdoor humidity to NoLongerEvil
+    triggers:
+      - trigger: state
+        entity_id: sensor.outdoor_humidity
+      - trigger: time_pattern
+        minutes: "/10"
+    actions:
+      - action: mqtt.publish
+        data:
+          topic: home/outdoor/humidity
+          payload: "{{ states('sensor.outdoor_humidity') }}"
+          retain: true
+```
+
+Set `MQTT_OUTDOOR_TEMPERATURE_UNIT` to match the sensor's unit. With `retain: true` the server gets the last reading as soon as it connects. It can't tell how old a retained reading is, so it counts the max age from when the reading arrives. While a thermostat's Home Assistant outdoor temperature comes from the local sensor, the server also keeps a retained marker at `<prefix>/<serial>/ha/outdoor_temperature_source`. After a restart, even with the sensor removed from the configuration, it uses the marker to replace that reading once it can no longer be renewed: with the weather service's value, or with unknown when there is none.
 
 ### Control Panel Login (Optional)
 

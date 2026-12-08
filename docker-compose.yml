@@ -63,6 +63,10 @@ services:
       # - MQTT_PASSWORD_FILE=/run/secrets/mqtt_password
       # - MQTT_TOPIC_PREFIX=nolongerevil
       # - MQTT_DISCOVERY_PREFIX=homeassistant
+      # - MQTT_OUTDOOR_TEMPERATURE_TOPIC=home/outdoor/temperature
+      # - MQTT_OUTDOOR_TEMPERATURE_UNIT=C
+      # - MQTT_OUTDOOR_HUMIDITY_TOPIC=home/outdoor/humidity
+      # - OUTDOOR_SENSOR_MAX_AGE_SECONDS=1800
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8082/health')"]
       interval: 30s

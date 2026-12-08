@@ -3,6 +3,8 @@
 import time
 from typing import Any
 
+import aiomqtt
+
 from nolongerevil.lib.consts import (
     HA_MODE_TO_NEST,
     NEST_MODE_TO_HA,
@@ -90,6 +92,76 @@ def celsius_to_fahrenheit(celsius: float) -> float:
 def fahrenheit_to_celsius(fahrenheit: float) -> float:
     """Convert Fahrenheit to Celsius."""
     return (fahrenheit - 32) * 5 / 9
+
+
+# Outdoor readings outside this range (Celsius) are treated as sensor faults.
+OUTDOOR_TEMPERATURE_RANGE_C = (-90.0, 70.0)
+
+
+def parse_outdoor_temperature(payload: str, unit: str = "C") -> float | None:
+    """Parse a local outdoor temperature sensor's MQTT payload into Celsius.
+
+    Accepts a bare number ("12.5"), which is also what a JSON number looks
+    like. Anything else, such as Home Assistant's "unavailable" or "unknown",
+    an empty payload, or a reading outside a plausible outdoor range, gives
+    None: no usable reading.
+
+    Args:
+        payload: Raw MQTT payload
+        unit: "C" or "F", the unit the sensor reports in
+
+    Returns:
+        Temperature in Celsius, or None
+    """
+    try:
+        value = float(payload.strip())
+    except ValueError:
+        return None
+    if value != value or value in (float("inf"), float("-inf")):  # NaN, inf
+        return None
+    temp_c = fahrenheit_to_celsius(value) if unit == "F" else value
+    low, high = OUTDOOR_TEMPERATURE_RANGE_C
+    if not low <= temp_c <= high:
+        return None
+    return temp_c
+
+
+def parse_outdoor_humidity(payload: str) -> float | None:
+    """Parse a local outdoor humidity sensor's MQTT payload (percent).
+
+    Same rules as parse_outdoor_temperature: a bare number, else None. Values
+    outside 0-100 are not a relative humidity and give None.
+    """
+    try:
+        value = float(payload.strip())
+    except ValueError:
+        return None
+    if not 0.0 <= value <= 100.0:  # also rejects NaN
+        return None
+    return value
+
+
+def is_own_topic(topic: str, topic_prefix: str) -> bool:
+    """Whether a topic is in the server's own namespace (``{prefix}/...``).
+
+    The server publishes its device state there, including the outdoor
+    temperature sensor, so a local outdoor sensor reading never comes from it.
+    """
+    return topic == topic_prefix or topic.startswith(f"{topic_prefix}/")
+
+
+def outdoor_topic_problem(topic_filter: str, topic_prefix: str) -> str | None:
+    """Say why a local outdoor sensor topic filter can't be used, or None if it can."""
+    try:
+        aiomqtt.Wildcard(topic_filter)
+    except (TypeError, ValueError):
+        return f"{topic_filter!r} is not a valid MQTT topic filter"
+    if is_own_topic(topic_filter, topic_prefix):
+        return (
+            f"{topic_filter!r} is under the topic prefix {topic_prefix!r}, where the "
+            "server publishes its own state; use a topic outside it"
+        )
+    return None
 
 
 def nest_mode_to_ha(nest_mode: str | NestMode | None) -> HaMode:
