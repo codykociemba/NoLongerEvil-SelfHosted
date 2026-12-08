@@ -1,5 +1,7 @@
 """Tests for using local outdoor temperature and humidity sensors over MQTT (issue #70)."""
 
+import asyncio
+import json
 from datetime import datetime, timedelta
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -10,9 +12,14 @@ from pydantic import ValidationError
 
 from nolongerevil.config import settings
 from nolongerevil.config.environment import Settings
-from nolongerevil.integrations.mqtt.helpers import parse_outdoor_humidity, parse_outdoor_temperature
+from nolongerevil.integrations.mqtt.helpers import (
+    outdoor_topic_problem,
+    parse_outdoor_humidity,
+    parse_outdoor_temperature,
+)
 from nolongerevil.integrations.mqtt.mqtt_integration import MqttIntegration
 from nolongerevil.lib.types import IntegrationConfig, WeatherData
+from nolongerevil.routes.control.registration import handle_mqtt_config
 from nolongerevil.services.weather_service import WeatherService
 
 SERIAL = "02AA01AB471205C0"
@@ -323,6 +330,153 @@ class TestMqttIntegration:
         await integration._handle_message(AsyncMock(), message("home/outdoor/temperature", b"4"))
 
         assert weather.get_local_outdoor_temperature_c() == 4.0
+
+
+class TestTopicFilters:
+    def test_valid_filters(self) -> None:
+        assert outdoor_topic_problem("home/outdoor/temperature", "nolongerevil") is None
+        assert outdoor_topic_problem("home/+/temperature", "nolongerevil") is None
+        assert outdoor_topic_problem("weather/#", "nolongerevil") is None
+
+    @pytest.mark.parametrize("topic", ["home/#/temperature", "home/out+door", "", "a/#/"])
+    def test_invalid_filters(self, topic: str) -> None:
+        assert outdoor_topic_problem(topic, "nolongerevil") is not None
+
+    @pytest.mark.parametrize("topic", ["nolongerevil/outdoor", "nolongerevil/+/ha/#"])
+    def test_filters_in_own_namespace(self, topic: str) -> None:
+        problem = outdoor_topic_problem(topic, "nolongerevil")
+        assert problem is not None
+        assert "topic prefix" in problem
+
+    def test_other_prefix_with_same_start_is_fine(self) -> None:
+        assert outdoor_topic_problem("nolongerevil-sensors/temp", "nolongerevil") is None
+
+
+class TestFeedbackAndFailures:
+    async def test_own_published_temperature_is_not_a_reading(self) -> None:
+        weather = make_weather_service(weather_payload(15.0, 59.0))
+        integration = make_integration(weather, topic="+/+/ha/outdoor_temperature")
+        client = AsyncMock()
+
+        await integration._handle_message(client, message(HA_TOPIC, b"11.5"))
+
+        assert weather.get_local_outdoor_temperature_c() is None
+        client.publish.assert_not_awaited()
+
+    async def test_catch_all_filter_ignores_own_state_topics(self) -> None:
+        weather = make_weather_service()
+        integration = make_integration(weather, topic="#", humidity_topic=None)
+
+        await integration._handle_message(
+            AsyncMock(), message(f"nolongerevil/{SERIAL}/ha/current_temperature", b"21")
+        )
+
+        assert weather.get_local_outdoor_temperature_c() is None
+
+    async def test_filter_under_prefix_is_ignored(self) -> None:
+        integration = make_integration(make_weather_service(), topic="nolongerevil/outdoor")
+
+        assert integration._outdoor_temperature_topic is None
+
+    async def test_invalid_filter_does_not_stop_command_handling(self) -> None:
+        integration = make_integration(make_weather_service(), topic="home/#/temperature")
+        client = AsyncMock()
+
+        await integration._subscribe_to_commands(client)
+        await integration._handle_message(client, message("home/x/temperature", b"4"))
+
+        subscribed = [c.args[0] for c in client.subscribe.await_args_list]
+        assert "home/#/temperature" not in subscribed
+        assert HUMIDITY_TOPIC in subscribed
+        assert "nolongerevil/+/+/set" in subscribed
+
+    async def test_failed_sensor_subscription_is_isolated(self) -> None:
+        integration = make_integration(make_weather_service())
+        client = AsyncMock()
+
+        async def subscribe(topic: str) -> None:
+            if topic == SENSOR_TOPIC:
+                raise aiomqtt.MqttError("rejected")
+
+        client.subscribe.side_effect = subscribe
+
+        await integration._subscribe_to_commands(client)
+
+        subscribed = [c.args[0] for c in client.subscribe.await_args_list]
+        assert HUMIDITY_TOPIC in subscribed
+
+    async def test_unknown_published_when_there_is_no_fallback(self) -> None:
+        weather = make_weather_service()  # no location, so no weather service temperature
+        integration = make_integration(weather)
+        client = AsyncMock()
+        await integration._handle_message(client, message(SENSOR_TOPIC, b"11.5"))
+        assert published(client)[HA_TOPIC] == "11.5"
+
+        await integration._handle_message(client, message(SENSOR_TOPIC, b"unavailable"))
+
+        assert published(client)[HA_TOPIC] == "None"
+        assert integration._outdoor_expiry_task is None
+
+    async def test_expired_reading_refreshes_ha_sensor(self) -> None:
+        weather = make_weather_service()
+        integration = make_integration(weather)
+        client = AsyncMock()
+        integration._active_client = client
+        integration._connected = True
+        with patch("nolongerevil.services.weather_service.time.monotonic", return_value=1000.0):
+            await integration._handle_message(client, message(SENSOR_TOPIC, b"11.5"))
+        task = integration._outdoor_expiry_task
+        assert task is not None
+        task.cancel()
+
+        later = 1000.0 + settings.outdoor_sensor_max_age_seconds + 1
+        with (
+            patch("nolongerevil.services.weather_service.time.monotonic", return_value=later),
+            patch.object(asyncio, "sleep", AsyncMock()) as sleep,
+        ):
+            await integration._refresh_after_expiry()
+
+        sleep.assert_awaited_once_with(settings.outdoor_sensor_max_age_seconds + 1)
+        assert published(client)[HA_TOPIC] == "None"
+
+    async def test_new_reading_restarts_expiry_timer(self) -> None:
+        integration = make_integration(make_weather_service())
+        client = AsyncMock()
+        await integration._handle_message(client, message(SENSOR_TOPIC, b"11.5"))
+        first = integration._outdoor_expiry_task
+
+        await integration._handle_message(client, message(SENSOR_TOPIC, b"12"))
+        await asyncio.sleep(0)
+
+        assert first is not None and first.cancelled()
+        second = integration._outdoor_expiry_task
+        assert second is not None and not second.done()
+        await integration.shutdown()
+        assert second.cancelled()
+
+
+class TestRegistration:
+    @staticmethod
+    def request(body: dict[str, Any]) -> MagicMock:
+        req = MagicMock()
+        req.json = AsyncMock(return_value=body)
+        return req
+
+    @pytest.mark.parametrize(
+        ("key", "topic"),
+        [
+            ("outdoorTemperatureTopic", "home/#/temperature"),
+            ("outdoorHumidityTopic", "nolongerevil/humidity"),
+            ("outdoorHumidityTopic", 5),
+        ],
+    )
+    async def test_rejects_unusable_topics(self, key: str, topic: Any) -> None:
+        response = await handle_mqtt_config(
+            self.request({"brokerUrl": "mqtt://broker:1883", key: topic})
+        )
+
+        assert response.status == 400
+        assert key in json.loads(response.text or "")["message"]
 
 
 class TestSettings:

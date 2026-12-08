@@ -51,7 +51,9 @@ from nolongerevil.integrations.mqtt.helpers import (
     is_device_away,
     is_eco_active,
     is_fan_running,
+    is_own_topic,
     nest_mode_to_ha,
+    outdoor_topic_problem,
     parse_outdoor_humidity,
     parse_outdoor_temperature,
 )
@@ -107,6 +109,9 @@ class MqttIntegration(BaseIntegration):
         self._availability_checker = availability_checker
         self._weather_service = weather_service
         self._weather_task: asyncio.Task[None] | None = None
+        self._outdoor_expiry_task: asyncio.Task[None] | None = None
+        # Whether the last outdoor temperature we published came from the local sensor
+        self._published_local_outdoor = False
         self._client: aiomqtt.Client | None = None
         self._active_client: aiomqtt.Client | None = None
         self._listener_task: asyncio.Task[None] | None = None
@@ -123,11 +128,24 @@ class MqttIntegration(BaseIntegration):
         self._ha_discovery = self.get_config_value("homeAssistantDiscovery", False)
         self._publish_raw = self.get_config_value("publishRaw", True)
         # Optional local outdoor sensor; its readings go to the weather service.
-        self._outdoor_temperature_topic: str | None = self.get_config_value(
-            "outdoorTemperatureTopic"
-        )
+        self._outdoor_temperature_topic = self._sensor_topic("outdoorTemperatureTopic")
         self._outdoor_temperature_unit: str = self.get_config_value("outdoorTemperatureUnit", "C")
-        self._outdoor_humidity_topic: str | None = self.get_config_value("outdoorHumidityTopic")
+        self._outdoor_humidity_topic = self._sensor_topic("outdoorHumidityTopic")
+
+    def _sensor_topic(self, key: str) -> str | None:
+        """Return a configured local sensor topic filter, or None if unset or unusable.
+
+        An unusable filter is logged and ignored, so it can't stop the listener
+        from handling thermostat commands.
+        """
+        topic_filter: str | None = self.get_config_value(key)
+        if not topic_filter:
+            return None
+        problem = outdoor_topic_problem(topic_filter, self._topic_prefix)
+        if problem:
+            logger.error(f"Ignoring {key}: {problem}")
+            return None
+        return topic_filter
 
     async def initialize(self) -> None:
         """Initialize the MQTT connection."""
@@ -144,11 +162,13 @@ class MqttIntegration(BaseIntegration):
         """Shutdown the MQTT connection."""
         self._connected = False
 
-        if self._weather_task:
-            self._weather_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._weather_task
-            self._weather_task = None
+        for task in (self._weather_task, self._outdoor_expiry_task):
+            if task:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+        self._weather_task = None
+        self._outdoor_expiry_task = None
 
         if self._listener_task:
             self._listener_task.cancel()
@@ -228,14 +248,19 @@ class MqttIntegration(BaseIntegration):
             await client.subscribe(topic)
             logger.debug(f"Subscribed to {topic}")
         if self._weather_service:
-            if self._outdoor_temperature_topic:
-                await client.subscribe(self._outdoor_temperature_topic)
-                logger.info(
-                    f"Using local outdoor temperature from {self._outdoor_temperature_topic}"
-                )
-            if self._outdoor_humidity_topic:
-                await client.subscribe(self._outdoor_humidity_topic)
-                logger.info(f"Using local outdoor humidity from {self._outdoor_humidity_topic}")
+            for what, sensor_topic in (
+                ("temperature", self._outdoor_temperature_topic),
+                ("humidity", self._outdoor_humidity_topic),
+            ):
+                if not sensor_topic:
+                    continue
+                # Optional: a failure here must not stop command handling.
+                try:
+                    await client.subscribe(sensor_topic)
+                except (aiomqtt.MqttError, ValueError) as e:
+                    logger.error(f"Could not subscribe to outdoor {what} topic {sensor_topic}: {e}")
+                    continue
+                logger.info(f"Using local outdoor {what} from {sensor_topic}")
 
     def _command_subscriptions(self) -> list[str]:
         """Return the command topic filters to subscribe to.
@@ -268,14 +293,18 @@ class MqttIntegration(BaseIntegration):
         else:
             payload = ""
 
-        if self._outdoor_temperature_topic and message.topic.matches(
-            self._outdoor_temperature_topic
-        ):
-            await self._handle_outdoor_temperature(client, payload)
-            return
-        if self._outdoor_humidity_topic and message.topic.matches(self._outdoor_humidity_topic):
-            self._handle_outdoor_humidity(payload)
-            return
+        # Never take a sensor reading from our own namespace: a filter such as
+        # "+/+/ha/outdoor_temperature" would otherwise feed the server's own
+        # published temperature back to it, renewing it forever.
+        if not is_own_topic(topic, self._topic_prefix):
+            if self._outdoor_temperature_topic and message.topic.matches(
+                self._outdoor_temperature_topic
+            ):
+                await self._handle_outdoor_temperature(client, payload)
+                return
+            if self._outdoor_humidity_topic and message.topic.matches(self._outdoor_humidity_topic):
+                self._handle_outdoor_humidity(payload)
+                return
 
         if not topic.endswith("/set"):
             return
@@ -814,7 +843,10 @@ class MqttIntegration(BaseIntegration):
     async def _publish_outdoor_temperature(self, client: aiomqtt.Client) -> None:
         """Publish the outdoor temperature from the weather service for all devices.
 
-        Nothing is published while no location is known yet.
+        Nothing is published while no location is known yet, unless the last
+        value published came from the local sensor and that reading is gone:
+        then it publishes "None" (unknown in Home Assistant), so the retained
+        reading doesn't stay on as if it were current.
         """
         if not self._weather_service:
             return
@@ -824,13 +856,21 @@ class MqttIntegration(BaseIntegration):
             logger.error(f"Failed to get outdoor temperature: {e}")
             return
         if temp_c is None:
-            logger.debug("No outdoor temperature available yet, not publishing")
-            return
+            if not self._published_local_outdoor:
+                logger.debug("No outdoor temperature available yet, not publishing")
+                return
+            logger.debug("Local outdoor reading gone and no fallback, publishing unknown")
+            payload = "None"
+        else:
+            payload = str(temp_c)
+        self._published_local_outdoor = (
+            self._weather_service.get_local_outdoor_temperature_c() is not None
+        )
 
         for serial in self._state_service.get_all_serials():
             await client.publish(
                 f"{self._topic_prefix}/{serial}/ha/outdoor_temperature",
-                str(temp_c),
+                payload,
                 retain=True,
             )
 
@@ -849,6 +889,29 @@ class MqttIntegration(BaseIntegration):
         self._weather_service.set_local_outdoor_temperature(temp_c)
         if self._ha_discovery:
             await self._publish_outdoor_temperature(client)
+            self._schedule_outdoor_expiry_refresh(temp_c is not None)
+
+    def _schedule_outdoor_expiry_refresh(self, have_reading: bool) -> None:
+        """Republish the outdoor temperature once the latest local reading expires.
+
+        Readings expire lazily in the weather service, so without this the Home
+        Assistant sensor would keep the stale reading until the next periodic
+        refresh. Each new reading restarts the timer.
+        """
+        if self._outdoor_expiry_task:
+            self._outdoor_expiry_task.cancel()
+            self._outdoor_expiry_task = None
+        if have_reading:
+            self._outdoor_expiry_task = asyncio.create_task(self._refresh_after_expiry())
+
+    async def _refresh_after_expiry(self) -> None:
+        await asyncio.sleep(settings.outdoor_sensor_max_age_seconds + 1)
+        client = self._active_client
+        if client is not None and self._connected:
+            try:
+                await self._publish_outdoor_temperature(client)
+            except Exception as e:
+                logger.error(f"Outdoor temperature refresh failed: {e}")
 
     def _handle_outdoor_humidity(self, payload: str) -> None:
         """Take a reading from the local outdoor humidity topic.

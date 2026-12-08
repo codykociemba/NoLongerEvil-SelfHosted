@@ -3,6 +3,8 @@
 import time
 from typing import Any
 
+import aiomqtt
+
 from nolongerevil.lib.consts import (
     HA_MODE_TO_NEST,
     NEST_MODE_TO_HA,
@@ -137,6 +139,29 @@ def parse_outdoor_humidity(payload: str) -> float | None:
     if not 0.0 <= value <= 100.0:  # also rejects NaN
         return None
     return value
+
+
+def is_own_topic(topic: str, topic_prefix: str) -> bool:
+    """Whether a topic is in the server's own namespace (``{prefix}/...``).
+
+    The server publishes its device state there, including the outdoor
+    temperature sensor, so a local outdoor sensor reading never comes from it.
+    """
+    return topic == topic_prefix or topic.startswith(f"{topic_prefix}/")
+
+
+def outdoor_topic_problem(topic_filter: str, topic_prefix: str) -> str | None:
+    """Say why a local outdoor sensor topic filter can't be used, or None if it can."""
+    try:
+        aiomqtt.Wildcard(topic_filter)
+    except (TypeError, ValueError):
+        return f"{topic_filter!r} is not a valid MQTT topic filter"
+    if is_own_topic(topic_filter, topic_prefix):
+        return (
+            f"{topic_filter!r} is under the topic prefix {topic_prefix!r}, where the "
+            "server publishes its own state; use a topic outside it"
+        )
+    return None
 
 
 def nest_mode_to_ha(nest_mode: str | NestMode | None) -> HaMode:

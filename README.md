@@ -143,11 +143,11 @@ To enable MQTT integration for Home Assistant:
 
 #### Local outdoor sensors
 
-By default the outdoor temperature comes from the weather service. If you have your own outdoor sensor, set `MQTT_OUTDOOR_TEMPERATURE_TOPIC` to a topic where it publishes a bare number, e.g. `12.5`. While its latest reading is newer than `OUTDOOR_SENSOR_MAX_AGE_SECONDS`, it replaces the weather service's current temperature, both in the weather sent to the thermostat and in the Home Assistant outdoor temperature sensor. The forecast and other conditions still come from the weather service. If the sensor stops reporting, or publishes something that isn't a number (such as Home Assistant's `unavailable`), the weather service's temperature is used again. MQTT wildcards (`+`, `#`) work in the topic.
+By default the outdoor temperature comes from the weather service. If you have your own outdoor sensor, set `MQTT_OUTDOOR_TEMPERATURE_TOPIC` to a topic where it publishes a bare number, e.g. `12.5`. While its latest reading is newer than `OUTDOOR_SENSOR_MAX_AGE_SECONDS`, it replaces the weather service's current temperature, both in the weather sent to the thermostat and in the Home Assistant outdoor temperature sensor. The forecast and other conditions still come from the weather service. If the sensor stops reporting, or publishes something that isn't a number (such as Home Assistant's `unavailable`), the weather service's temperature is used again. MQTT wildcards (`+`, `#`) work in the topic. Messages under the server's own `MQTT_TOPIC_PREFIX` are never taken as sensor readings, so use a topic outside it.
 
 `MQTT_OUTDOOR_HUMIDITY_TOPIC` works the same way for the outdoor relative humidity (a number from 0 to 100), which replaces the weather service's current humidity in the weather sent to the thermostat. Either sensor can be used without the other.
 
-To feed it from a Home Assistant sensor, publish its state from an automation:
+To feed it from a Home Assistant sensor, publish its state from an automation. Publish on every change, and also on a timer shorter than `OUTDOOR_SENSOR_MAX_AGE_SECONDS`: a sensor whose reading stays steady doesn't change state, and without the timer the reading would expire and the weather service would take over again.
 
 ```yaml
 automation:
@@ -155,6 +155,8 @@ automation:
     triggers:
       - trigger: state
         entity_id: sensor.outdoor_temperature
+      - trigger: time_pattern
+        minutes: "/10"
     actions:
       - action: mqtt.publish
         data:
@@ -165,6 +167,8 @@ automation:
     triggers:
       - trigger: state
         entity_id: sensor.outdoor_humidity
+      - trigger: time_pattern
+        minutes: "/10"
     actions:
       - action: mqtt.publish
         data:

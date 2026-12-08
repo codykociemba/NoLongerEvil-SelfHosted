@@ -10,6 +10,7 @@ from datetime import datetime
 
 from aiohttp import web
 
+from nolongerevil.integrations.mqtt.helpers import outdoor_topic_problem
 from nolongerevil.lib.logger import get_logger
 from nolongerevil.lib.types import DeviceObject, DeviceOwner, IntegrationConfig, UserInfo
 from nolongerevil.services.device_state_service import DeviceStateService
@@ -373,6 +374,18 @@ async def handle_mqtt_config(request: web.Request) -> web.Response:
             {"success": False, "message": "outdoorTemperatureUnit must be C or F"},
             status=400,
         )
+
+    for key in ("outdoorTemperatureTopic", "outdoorHumidityTopic"):
+        topic_filter = mqtt_config[key]
+        if topic_filter is None or topic_filter == "":  # unset
+            continue
+        problem = (
+            f"{key} must be a string"
+            if not isinstance(topic_filter, str)
+            else outdoor_topic_problem(topic_filter, mqtt_config["topicPrefix"])
+        )
+        if problem:
+            return web.json_response({"success": False, "message": f"{key}: {problem}"}, status=400)
 
     # Remove None values
     mqtt_config = {k: v for k, v in mqtt_config.items() if v is not None}
