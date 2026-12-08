@@ -561,6 +561,52 @@ class TestRetainedTemperatureCleanup:
         assert published(client)[SOURCE_TOPIC] == ""
 
 
+class TestOutdoorPublishOrdering:
+    async def test_markers_republished_after_cache_reset(self) -> None:
+        # The connect path clears the marker cache (the broker may have lost
+        # retained state); the next local publish must write the marker again.
+        integration = make_integration(make_weather_service())
+        await integration._handle_message(AsyncMock(), message(SENSOR_TOPIC, b"11.5"))
+        integration._local_outdoor_retained.clear()
+        client = AsyncMock()
+
+        await integration._publish_outdoor_temperature(client)
+
+        assert published(client)[SOURCE_TOPIC] == "local"
+        assert published(client)[HA_TOPIC] == "11.5"
+
+    async def test_slow_refresh_does_not_overwrite_newer_reading(self) -> None:
+        weather = make_weather_service()  # no fallback
+        integration = make_integration(weather)
+        client = AsyncMock()
+        integration._local_outdoor_retained.add(SERIAL)  # an older local reading is retained
+        release = asyncio.Event()
+        original = weather.get_outdoor_temperature_c
+
+        async def slow_lookup() -> float | None:
+            result = await original()  # None: no local reading, no location
+            await release.wait()
+            return result
+
+        weather.get_outdoor_temperature_c = slow_lookup  # type: ignore[method-assign]
+        refresh = asyncio.create_task(integration._publish_outdoor_temperature(client))
+        await asyncio.sleep(0)
+        sensor = asyncio.create_task(
+            integration._handle_message(client, message(SENSOR_TOPIC, b"11.5"))
+        )
+        await asyncio.sleep(0)
+        release.set()
+        await asyncio.gather(refresh, sensor)
+
+        assert published(client)[HA_TOPIC] == "11.5"
+        # Already marked, so the marker is neither removed nor rewritten, and no
+        # stale "None" goes out.
+        assert SOURCE_TOPIC not in published(client)
+        assert "None" not in [c.args[1] for c in client.publish.await_args_list]
+        assert integration._local_outdoor_retained == {SERIAL}
+        await integration.shutdown()
+
+
 class TestRegistration:
     @staticmethod
     def request(body: dict[str, Any]) -> MagicMock:

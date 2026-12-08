@@ -134,6 +134,10 @@ class MqttIntegration(BaseIntegration):
         # _outdoor_source_topic), which also restore it after a restart, even
         # if the sensor has been unconfigured since.
         self._local_outdoor_retained: set[str] = set()
+        # Serializes outdoor temperature publishes (sensor messages, the periodic
+        # refresh, expiry and marker handling), so a slow one can't overwrite a
+        # newer one.
+        self._outdoor_publish_lock = asyncio.Lock()
 
     def _sensor_topic(self, key: str) -> str | None:
         """Return a configured local sensor topic filter, or None if unset or unusable.
@@ -215,6 +219,9 @@ class MqttIntegration(BaseIntegration):
                     self._connected = True
                     self._last_discovery.clear()  # broker may have lost retained configs
                     self._last_state.clear()
+                    # The broker may have lost the retained markers too; any it
+                    # kept are delivered again on subscribe.
+                    self._local_outdoor_retained.clear()
                     logger.info("MQTT connected")
 
                     # Subscribe to command topics
@@ -901,6 +908,10 @@ class MqttIntegration(BaseIntegration):
         partial publish, or a restart, can't leave a local reading behind
         unmarked.
         """
+        async with self._outdoor_publish_lock:
+            await self._publish_outdoor_temperature_locked(client)
+
+    async def _publish_outdoor_temperature_locked(self, client: aiomqtt.Client) -> None:
         if not self._weather_service:
             return
         try:
@@ -908,7 +919,11 @@ class MqttIntegration(BaseIntegration):
         except Exception as e:
             logger.error(f"Failed to get outdoor temperature: {e}")
             return
-        from_local = self._weather_service.get_local_outdoor_temperature_c() is not None
+        # A local reading may have arrived while the fallback was looked up; it wins.
+        local = self._weather_service.get_local_outdoor_temperature_c()
+        from_local = local is not None
+        if local is not None:
+            temp_c = local
 
         if temp_c is None:
             if not self._local_outdoor_retained:
