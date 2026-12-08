@@ -20,6 +20,13 @@ def test_min_temp_matches_45f_floor():
     assert payload("heat")["min_temp"] == 9
 
 
+def test_climate_takes_the_device_name():
+    data = payload("heat")
+    # null (not the device name) so HA doesn't show "Hallway Hallway"
+    assert data["name"] is None
+    assert data["device"]["name"] == "Hallway"
+
+
 def test_home_away_is_presence():
     data = build_occupancy_binary_sensor_discovery("ABC123", "nolongerevil")
     assert data["device_class"] == "presence"
