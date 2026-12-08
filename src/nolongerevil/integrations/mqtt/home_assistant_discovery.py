@@ -63,8 +63,10 @@ def build_climate_discovery_payload(
     payload: dict[str, Any] = {
         # Unique identifier
         "unique_id": f"nolongerevil_{serial}",
-        # Device name
-        "name": device_name,
+        # No entity name: the climate is the device's main entity, so HA names it
+        # after the device alone. Setting it to device_name doubled it ("Hallway
+        # Hallway"), because HA prefixes the device name to every entity name.
+        "name": None,
         # NEW: HA 2026.4+ compliant
         "default_entity_id": f"climate.nest_{serial}",
         # Device info (groups all entities together)
