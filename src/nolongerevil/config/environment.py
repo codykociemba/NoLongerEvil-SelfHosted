@@ -1,6 +1,7 @@
 """Environment configuration with validation."""
 
 from pathlib import Path
+from typing import Literal
 from urllib.parse import urlparse, urlunparse
 
 from pydantic import Field, model_validator
@@ -161,6 +162,25 @@ class Settings(BaseSettings):
     mqtt_discovery_prefix: str = Field(
         default="homeassistant",
         description="Home Assistant MQTT discovery prefix",
+    )
+    mqtt_outdoor_temperature_topic: str | None = Field(
+        default=None,
+        description=(
+            "MQTT topic of a local outdoor temperature sensor. While it reports, "
+            "its reading replaces the weather service's current temperature."
+        ),
+    )
+    mqtt_outdoor_temperature_unit: Literal["C", "F"] = Field(
+        default="C",
+        description="Unit of the readings on MQTT_OUTDOOR_TEMPERATURE_TOPIC (C or F)",
+    )
+    outdoor_temperature_max_age_seconds: int = Field(
+        default=1800,
+        gt=0,
+        description=(
+            "How long a local outdoor temperature reading is used after it "
+            "arrives; after that the weather service's temperature is used again"
+        ),
     )
 
     # Read a secret from a file instead (Docker secrets): <NAME>_FILE=/run/secrets/...

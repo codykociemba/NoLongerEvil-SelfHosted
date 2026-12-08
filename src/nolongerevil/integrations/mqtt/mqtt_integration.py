@@ -52,6 +52,7 @@ from nolongerevil.integrations.mqtt.helpers import (
     is_eco_active,
     is_fan_running,
     nest_mode_to_ha,
+    parse_outdoor_temperature,
 )
 from nolongerevil.integrations.mqtt.home_assistant_discovery import (
     get_all_discovery_configs,
@@ -120,6 +121,11 @@ class MqttIntegration(BaseIntegration):
         self._password = self.get_config_value("password")
         self._ha_discovery = self.get_config_value("homeAssistantDiscovery", False)
         self._publish_raw = self.get_config_value("publishRaw", True)
+        # Optional local outdoor sensor; its readings go to the weather service.
+        self._outdoor_temperature_topic: str | None = self.get_config_value(
+            "outdoorTemperatureTopic"
+        )
+        self._outdoor_temperature_unit: str = self.get_config_value("outdoorTemperatureUnit", "C")
 
     async def initialize(self) -> None:
         """Initialize the MQTT connection."""
@@ -215,10 +221,13 @@ class MqttIntegration(BaseIntegration):
                 break
 
     async def _subscribe_to_commands(self, client: aiomqtt.Client) -> None:
-        """Subscribe to command topics."""
+        """Subscribe to command topics, and to the local outdoor sensor if set."""
         for topic in self._command_subscriptions():
             await client.subscribe(topic)
             logger.debug(f"Subscribed to {topic}")
+        if self._outdoor_temperature_topic and self._weather_service:
+            await client.subscribe(self._outdoor_temperature_topic)
+            logger.info(f"Using local outdoor temperature from {self._outdoor_temperature_topic}")
 
     def _command_subscriptions(self) -> list[str]:
         """Return the command topic filters to subscribe to.
@@ -250,6 +259,12 @@ class MqttIntegration(BaseIntegration):
             payload = str(raw_payload)
         else:
             payload = ""
+
+        if self._outdoor_temperature_topic and message.topic.matches(
+            self._outdoor_temperature_topic
+        ):
+            await self._handle_outdoor_temperature(client, payload)
+            return
 
         if not topic.endswith("/set"):
             return
@@ -807,6 +822,22 @@ class MqttIntegration(BaseIntegration):
                 str(temp_c),
                 retain=True,
             )
+
+    async def _handle_outdoor_temperature(self, client: aiomqtt.Client, payload: str) -> None:
+        """Take a reading from the local outdoor sensor topic.
+
+        A payload that isn't a usable temperature (e.g. "unavailable") drops
+        the previous reading, so the weather service is used again at once
+        instead of after the reading ages out.
+        """
+        if not self._weather_service:
+            return
+        temp_c = parse_outdoor_temperature(payload, self._outdoor_temperature_unit)
+        if temp_c is None:
+            logger.debug(f"Ignoring outdoor temperature payload {payload!r}")
+        self._weather_service.set_local_outdoor_temperature(temp_c)
+        if self._ha_discovery:
+            await self._publish_outdoor_temperature(client)
 
     async def _run_outdoor_temperature_loop(self) -> None:
         """Refresh the outdoor temperature sensor on the weather cache cadence."""

@@ -1,5 +1,6 @@
 """Weather service with caching and proxying."""
 
+import time
 from datetime import datetime, timedelta
 from typing import Any
 from urllib.parse import quote
@@ -31,6 +32,54 @@ class WeatherService:
         """
         self._storage = storage
         self._session: aiohttp.ClientSession | None = None
+        # Latest reading from a local outdoor sensor (MQTT), and when it arrived
+        # (time.monotonic()). None when there is no usable reading.
+        self._local_temp_c: float | None = None
+        self._local_temp_at: float = 0.0
+
+    def set_local_outdoor_temperature(self, temp_c: float | None) -> None:
+        """Record a reading from a local outdoor temperature sensor.
+
+        While the reading is fresh (OUTDOOR_TEMPERATURE_MAX_AGE_SECONDS), it
+        replaces the weather service's current temperature in the weather sent
+        to thermostats and in the outdoor temperature sensor. None drops it, so
+        the weather service's temperature is used again straight away.
+
+        Args:
+            temp_c: Temperature in Celsius, or None to drop the reading
+        """
+        self._local_temp_c = temp_c
+        self._local_temp_at = time.monotonic()
+
+    def get_local_outdoor_temperature_c(self) -> float | None:
+        """Return the local outdoor temperature if a fresh reading is known."""
+        if self._local_temp_c is None:
+            return None
+        age = time.monotonic() - self._local_temp_at
+        if age > settings.outdoor_temperature_max_age_seconds:
+            return None
+        return self._local_temp_c
+
+    def _apply_local_temperature(self, data: dict[str, Any]) -> dict[str, Any]:
+        """Return the weather data with a fresh local temperature as the current one.
+
+        The cached response is left untouched: only the returned copy changes,
+        so the weather service's own reading comes back once the local sensor
+        stops reporting. The forecast and other current conditions are kept.
+        """
+        temp_c = self.get_local_outdoor_temperature_c()
+        if temp_c is None or not isinstance(data, dict):
+            return data
+        result = dict(data)
+        for key, value in data.items():
+            if not isinstance(value, dict) or not isinstance(value.get("current"), dict):
+                continue
+            current = dict(value["current"])
+            current["temp_c"] = round(temp_c, 1)
+            if "temp_f" in current:
+                current["temp_f"] = round(temp_c * 9 / 5 + 32, 1)
+            result[key] = {**value, "current": current}
+        return result
 
     async def initialize(self) -> None:
         """Initialize the HTTP session.
@@ -90,7 +139,7 @@ class WeatherService:
         cached = await self._storage.get_cached_weather(cache_postal, cache_country)
         if cached and self._is_cache_valid(cached):
             logger.debug(f"Weather cache hit for {cache_postal}/{cache_country}")
-            return cached.data
+            return self._apply_local_temperature(cached.data)
 
         # Fetch from Nest weather API
         logger.debug(f"Weather cache miss for {cache_postal}/{cache_country}, fetching...")
@@ -106,14 +155,14 @@ class WeatherService:
                     data=data,
                 )
                 await self._storage.cache_weather(weather)
-                return data
+                return self._apply_local_temperature(data)
         except Exception as e:
             logger.error(f"Failed to fetch weather: {e}")
 
         # Return stale cache if available
         if cached:
             logger.warning(f"Returning stale weather cache for {cache_postal}/{cache_country}")
-            return cached.data
+            return self._apply_local_temperature(cached.data)
 
         return None
 
@@ -126,9 +175,15 @@ class WeatherService:
         querying the weather API without a location (which would geolocate the
         server instead of the house).
 
+        A fresh reading from a local outdoor sensor wins, and needs no location.
+
         Returns:
             Temperature in Celsius, or None if no location or value is known
         """
+        local = self.get_local_outdoor_temperature_c()
+        if local is not None:
+            return local
+
         cached = await self._storage.get_latest_cached_weather()
         if not cached:
             return None

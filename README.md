@@ -136,6 +136,31 @@ To enable MQTT integration for Home Assistant:
 | `MQTT_USER_FILE`, `MQTT_PASSWORD_FILE` | - | Read the MQTT username or password from a file instead, e.g. a Docker secret at `/run/secrets/mqtt_password` |
 | `MQTT_TOPIC_PREFIX` | `nolongerevil` | Prefix for MQTT topics |
 | `MQTT_DISCOVERY_PREFIX` | `homeassistant` | Home Assistant discovery prefix |
+| `MQTT_OUTDOOR_TEMPERATURE_TOPIC` | - | Topic of a local outdoor temperature sensor (optional, see below) |
+| `MQTT_OUTDOOR_TEMPERATURE_UNIT` | `C` | Unit the sensor reports in, `C` or `F` |
+| `OUTDOOR_TEMPERATURE_MAX_AGE_SECONDS` | `1800` | How long a sensor reading is used before falling back to the weather service |
+
+#### Local outdoor temperature sensor
+
+By default the outdoor temperature comes from the weather service. If you have your own outdoor sensor, set `MQTT_OUTDOOR_TEMPERATURE_TOPIC` to a topic where it publishes a bare number, e.g. `12.5`. While its latest reading is newer than `OUTDOOR_TEMPERATURE_MAX_AGE_SECONDS`, it replaces the weather service's current temperature, both in the weather sent to the thermostat and in the Home Assistant outdoor temperature sensor. The forecast and other conditions still come from the weather service. If the sensor stops reporting, or publishes something that isn't a number (such as Home Assistant's `unavailable`), the weather service's temperature is used again. MQTT wildcards (`+`, `#`) work in the topic.
+
+To feed it from a Home Assistant sensor, publish its state from an automation:
+
+```yaml
+automation:
+  - alias: Outdoor temperature to NoLongerEvil
+    triggers:
+      - trigger: state
+        entity_id: sensor.outdoor_temperature
+    actions:
+      - action: mqtt.publish
+        data:
+          topic: home/outdoor/temperature
+          payload: "{{ states('sensor.outdoor_temperature') }}"
+          retain: true
+```
+
+Set `MQTT_OUTDOOR_TEMPERATURE_UNIT` to match the sensor's unit. With `retain: true` the server gets the last reading as soon as it connects. It can't tell how old a retained reading is, so it counts the max age from when the reading arrives.
 
 ### Control Panel Login (Optional)
 

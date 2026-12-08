@@ -92,6 +92,38 @@ def fahrenheit_to_celsius(fahrenheit: float) -> float:
     return (fahrenheit - 32) * 5 / 9
 
 
+# Outdoor readings outside this range (Celsius) are treated as sensor faults.
+OUTDOOR_TEMPERATURE_RANGE_C = (-90.0, 70.0)
+
+
+def parse_outdoor_temperature(payload: str, unit: str = "C") -> float | None:
+    """Parse a local outdoor temperature sensor's MQTT payload into Celsius.
+
+    Accepts a bare number ("12.5"), which is also what a JSON number looks
+    like. Anything else, such as Home Assistant's "unavailable" or "unknown",
+    an empty payload, or a reading outside a plausible outdoor range, gives
+    None: no usable reading.
+
+    Args:
+        payload: Raw MQTT payload
+        unit: "C" or "F", the unit the sensor reports in
+
+    Returns:
+        Temperature in Celsius, or None
+    """
+    try:
+        value = float(payload.strip())
+    except ValueError:
+        return None
+    if value != value or value in (float("inf"), float("-inf")):  # NaN, inf
+        return None
+    temp_c = fahrenheit_to_celsius(value) if unit == "F" else value
+    low, high = OUTDOOR_TEMPERATURE_RANGE_C
+    if not low <= temp_c <= high:
+        return None
+    return temp_c
+
+
 def nest_mode_to_ha(nest_mode: str | NestMode | None) -> HaMode:
     """Convert Nest mode to Home Assistant mode.
 

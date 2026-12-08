@@ -326,7 +326,9 @@ async def handle_mqtt_config(request: web.Request) -> web.Response:
             "password": "pass",  # Optional
             "topicPrefix": "nolongerevil",
             "discoveryPrefix": "homeassistant",
-            "homeAssistantDiscovery": true
+            "homeAssistantDiscovery": true,
+            "outdoorTemperatureTopic": "home/outdoor/temperature",  # Optional
+            "outdoorTemperatureUnit": "C"  # Optional, C or F
         }
 
     Returns:
@@ -359,7 +361,16 @@ async def handle_mqtt_config(request: web.Request) -> web.Response:
         "discoveryPrefix": body.get("discoveryPrefix", "homeassistant"),
         "publishRaw": body.get("publishRaw", True),
         "homeAssistantDiscovery": body.get("homeAssistantDiscovery", True),
+        "outdoorTemperatureTopic": body.get("outdoorTemperatureTopic"),
+        "outdoorTemperatureUnit": body.get("outdoorTemperatureUnit"),
     }
+
+    unit = mqtt_config["outdoorTemperatureUnit"]
+    if unit is not None and unit not in ("C", "F"):
+        return web.json_response(
+            {"success": False, "message": "outdoorTemperatureUnit must be C or F"},
+            status=400,
+        )
 
     # Remove None values
     mqtt_config = {k: v for k, v in mqtt_config.items() if v is not None}
