@@ -177,7 +177,7 @@ automation:
           retain: true
 ```
 
-Set `MQTT_OUTDOOR_TEMPERATURE_UNIT` to match the sensor's unit. With `retain: true` the server gets the last reading as soon as it connects. It can't tell how old a retained reading is, so it counts the max age from when the reading arrives.
+Set `MQTT_OUTDOOR_TEMPERATURE_UNIT` to match the sensor's unit. With `retain: true` the server gets the last reading as soon as it connects. It can't tell how old a retained reading is, so it counts the max age from when the reading arrives. While a thermostat's Home Assistant outdoor temperature comes from the local sensor, the server also keeps a retained marker at `<prefix>/<serial>/ha/outdoor_temperature_source`. After a restart, even with the sensor removed from the configuration, it uses the marker to replace that reading once it can no longer be renewed: with the weather service's value, or with unknown when there is none.
 
 ### Control Panel Login (Optional)
 

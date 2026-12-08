@@ -129,10 +129,11 @@ class MqttIntegration(BaseIntegration):
         self._outdoor_temperature_topic = self._sensor_topic("outdoorTemperatureTopic")
         self._outdoor_temperature_unit: str = self.get_config_value("outdoorTemperatureUnit", "C")
         self._outdoor_humidity_topic = self._sensor_topic("outdoorHumidityTopic")
-        # Whether the retained outdoor temperature may have come from the local
-        # sensor. With a sensor configured, assume so at startup: a reading
-        # retained before a restart must still be cleared if it isn't renewed.
-        self._published_local_outdoor = bool(self._outdoor_temperature_topic)
+        # Serials whose retained outdoor temperature may be a local sensor
+        # reading. Mirrors the retained "local" markers on the broker (see
+        # _outdoor_source_topic), which also restore it after a restart, even
+        # if the sensor has been unconfigured since.
+        self._local_outdoor_retained: set[str] = set()
 
     def _sensor_topic(self, key: str) -> str | None:
         """Return a configured local sensor topic filter, or None if unset or unusable.
@@ -263,6 +264,13 @@ class MqttIntegration(BaseIntegration):
                     logger.error(f"Could not subscribe to outdoor {what} topic {sensor_topic}: {e}")
                     continue
                 logger.info(f"Using local outdoor {what} from {sensor_topic}")
+            if self._ha_discovery:
+                # Always, sensor configured or not: a local reading retained by
+                # an earlier run must be cleared once it can't be renewed.
+                try:
+                    await client.subscribe(self._outdoor_source_topic("+"))
+                except (aiomqtt.MqttError, ValueError) as e:
+                    logger.error(f"Could not subscribe to outdoor temperature markers: {e}")
 
     def _command_subscriptions(self) -> list[str]:
         """Return the command topic filters to subscribe to.
@@ -294,6 +302,12 @@ class MqttIntegration(BaseIntegration):
             payload = str(raw_payload)
         else:
             payload = ""
+
+        if self._ha_discovery and self._weather_service:
+            serial = self._outdoor_source_serial(topic)
+            if serial is not None:
+                await self._handle_outdoor_source(client, serial, payload)
+                return
 
         # Never take a sensor reading from our own namespace: a filter such as
         # "+/+/ha/outdoor_temperature" would otherwise feed the server's own
@@ -842,16 +856,50 @@ class MqttIntegration(BaseIntegration):
 
         logger.debug(f"Published HA state for {serial}")
 
+    def _outdoor_temperature_topic_for(self, serial: str) -> str:
+        return f"{self._topic_prefix}/{serial}/ha/outdoor_temperature"
+
+    def _outdoor_source_topic(self, serial: str) -> str:
+        """Retained marker: "local" while a device's outdoor temperature may be a local reading."""
+        return f"{self._topic_prefix}/{serial}/ha/outdoor_temperature_source"
+
+    def _outdoor_source_serial(self, topic: str) -> str | None:
+        match = re.match(
+            rf"^{re.escape(self._topic_prefix)}/([^/]+)/ha/outdoor_temperature_source$", topic
+        )
+        return match.group(1) if match else None
+
+    async def _handle_outdoor_source(
+        self, client: aiomqtt.Client, serial: str, payload: str
+    ) -> None:
+        """Track a retained local-reading marker, e.g. one left by an earlier run.
+
+        If there is no current local reading to back it, republish now: that
+        replaces the old reading with the weather service's value, or with
+        unknown when there is none.
+        """
+        if payload != "local":
+            self._local_outdoor_retained.discard(serial)
+            return
+        self._local_outdoor_retained.add(serial)
+        if (
+            self._weather_service
+            and self._weather_service.get_local_outdoor_temperature_c() is None
+        ):
+            await self._publish_outdoor_temperature(client)
+
     async def _publish_outdoor_temperature(self, client: aiomqtt.Client) -> None:
         """Publish the outdoor temperature from the weather service for all devices.
 
-        Nothing is published while no location is known yet, unless the
-        retained value may have come from the local sensor (it was published
-        from it, or a sensor is configured and nothing has been published since
-        startup) and there is no current reading: then it publishes "None"
-        (unknown in Home Assistant), so the old reading doesn't stay on as if it
-        were current. A retained sensor reading arrives right after subscribing
-        and replaces it.
+        Nothing is published while no location is known yet, except where the
+        retained value may be a local sensor reading that is no longer current:
+        there it publishes "None" (unknown in Home Assistant), so the old
+        reading doesn't stay on as if it were current.
+
+        A retained "local" marker is set before a local reading is published
+        and removed only after the reading has been replaced, so a failed or
+        partial publish, or a restart, can't leave a local reading behind
+        unmarked.
         """
         if not self._weather_service:
             return
@@ -860,24 +908,34 @@ class MqttIntegration(BaseIntegration):
         except Exception as e:
             logger.error(f"Failed to get outdoor temperature: {e}")
             return
+        from_local = self._weather_service.get_local_outdoor_temperature_c() is not None
+
         if temp_c is None:
-            if not self._published_local_outdoor:
+            if not self._local_outdoor_retained:
                 logger.debug("No outdoor temperature available yet, not publishing")
                 return
             logger.debug("Local outdoor reading gone and no fallback, publishing unknown")
-            payload = "None"
-        else:
-            payload = str(temp_c)
-        from_local = self._weather_service.get_local_outdoor_temperature_c() is not None
+            for serial in sorted(self._local_outdoor_retained):
+                await client.publish(
+                    self._outdoor_temperature_topic_for(serial), "None", retain=True
+                )
+                await self._clear_outdoor_source(client, serial)
+            return
 
         for serial in self._state_service.get_all_serials():
+            if from_local and serial not in self._local_outdoor_retained:
+                await client.publish(self._outdoor_source_topic(serial), "local", retain=True)
+                self._local_outdoor_retained.add(serial)
             await client.publish(
-                f"{self._topic_prefix}/{serial}/ha/outdoor_temperature",
-                payload,
-                retain=True,
+                self._outdoor_temperature_topic_for(serial), str(temp_c), retain=True
             )
-        # Only once published: if a clear fails, the next refresh retries it.
-        self._published_local_outdoor = from_local
+            if not from_local and serial in self._local_outdoor_retained:
+                await self._clear_outdoor_source(client, serial)
+
+    async def _clear_outdoor_source(self, client: aiomqtt.Client, serial: str) -> None:
+        """Remove a device's local-reading marker, once its reading has been replaced."""
+        await client.publish(self._outdoor_source_topic(serial), "", retain=True)
+        self._local_outdoor_retained.discard(serial)
 
     async def _handle_outdoor_temperature(self, client: aiomqtt.Client, payload: str) -> None:
         """Take a reading from the local outdoor sensor topic.

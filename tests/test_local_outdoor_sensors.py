@@ -455,35 +455,95 @@ class TestFeedbackAndFailures:
         assert second.cancelled()
 
 
+SOURCE_TOPIC = f"nolongerevil/{SERIAL}/ha/outdoor_temperature_source"
+SERIAL_2 = "02AA01AB471205C1"
+HA_TOPIC_2 = f"nolongerevil/{SERIAL_2}/ha/outdoor_temperature"
+SOURCE_TOPIC_2 = f"nolongerevil/{SERIAL_2}/ha/outdoor_temperature_source"
+
+
 class TestRetainedTemperatureCleanup:
-    async def test_cleared_after_restart_without_new_reading(self) -> None:
-        # A fresh integration (as after a restart) with a sensor configured, no
-        # reading yet and no location: the broker may still hold a retained
-        # local reading from before, so it is cleared.
+    async def test_local_reading_is_marked_before_it_is_published(self) -> None:
         integration = make_integration(make_weather_service())
         client = AsyncMock()
 
-        await integration._publish_outdoor_temperature(client)
+        await integration._handle_message(client, message(SENSOR_TOPIC, b"11.5"))
+
+        topics = [c.args[0] for c in client.publish.await_args_list]
+        assert topics.index(SOURCE_TOPIC) < topics.index(HA_TOPIC)
+        assert published(client)[SOURCE_TOPIC] == "local"
+
+    async def test_subscribes_to_markers_without_a_sensor(self) -> None:
+        integration = make_integration(make_weather_service(), topic=None, humidity_topic=None)
+        client = AsyncMock()
+
+        await integration._subscribe_to_commands(client)
+
+        subscribed = [c.args[0] for c in client.subscribe.await_args_list]
+        assert "nolongerevil/+/ha/outdoor_temperature_source" in subscribed
+
+    @pytest.mark.parametrize("topic", [SENSOR_TOPIC, None])
+    async def test_marker_from_earlier_run_clears_reading(self, topic: str | None) -> None:
+        # After a restart, with the sensor still configured or removed since:
+        # the retained marker says the retained reading is local, and there is
+        # neither a current reading nor a weather service value.
+        integration = make_integration(make_weather_service(), topic=topic)
+        client = AsyncMock()
+
+        await integration._handle_message(client, message(SOURCE_TOPIC, b"local"))
 
         assert published(client)[HA_TOPIC] == "None"
+        assert published(client)[SOURCE_TOPIC] == ""
+        assert integration._local_outdoor_retained == set()
 
-    async def test_not_cleared_without_a_sensor_configured(self) -> None:
-        integration = make_integration(make_weather_service(), topic=None)
+    async def test_marker_from_earlier_run_replaced_by_weather(self) -> None:
+        weather = make_weather_service(weather_payload(15.0, 59.0))
+        integration = make_integration(weather, topic=None)
         client = AsyncMock()
 
-        await integration._publish_outdoor_temperature(client)
+        await integration._handle_message(client, message(SOURCE_TOPIC, b"local"))
 
-        assert HA_TOPIC not in published(client)
+        assert published(client)[HA_TOPIC] == "15.0"
+        assert published(client)[SOURCE_TOPIC] == ""
 
-    async def test_cleared_only_once(self) -> None:
+    async def test_marker_echo_with_current_reading_publishes_nothing(self) -> None:
+        integration = make_integration(make_weather_service())
+        await integration._handle_message(AsyncMock(), message(SENSOR_TOPIC, b"11.5"))
+        client = AsyncMock()
+
+        await integration._handle_message(client, message(SOURCE_TOPIC, b"local"))
+
+        client.publish.assert_not_awaited()
+
+    async def test_nothing_published_without_marker_or_location(self) -> None:
         integration = make_integration(make_weather_service())
         client = AsyncMock()
-        await integration._publish_outdoor_temperature(client)
-        client.publish.reset_mock()
 
         await integration._publish_outdoor_temperature(client)
 
         client.publish.assert_not_awaited()
+
+    async def test_partial_publish_still_clears_published_device(self) -> None:
+        weather = make_weather_service()
+        integration = make_integration(weather)
+        integration._state_service.get_all_serials.return_value = [SERIAL, SERIAL_2]  # type: ignore[attr-defined]
+        weather.set_local_outdoor_temperature(11.5)
+        failing = AsyncMock()
+
+        async def publish(topic: str, *_args: Any, **_kwargs: Any) -> None:
+            if topic == HA_TOPIC_2:
+                raise aiomqtt.MqttError("disconnected")
+
+        failing.publish.side_effect = publish
+        with pytest.raises(aiomqtt.MqttError):
+            await integration._publish_outdoor_temperature(failing)
+
+        weather.set_local_outdoor_temperature(None)  # expired before a good refresh
+        client = AsyncMock()
+        await integration._publish_outdoor_temperature(client)
+
+        assert published(client)[HA_TOPIC] == "None"
+        assert published(client)[HA_TOPIC_2] == "None"  # marked before its failed publish
+        assert integration._local_outdoor_retained == set()
 
     async def test_failed_clear_is_retried(self) -> None:
         integration = make_integration(make_weather_service())
@@ -498,6 +558,7 @@ class TestRetainedTemperatureCleanup:
         await integration._publish_outdoor_temperature(client)
 
         assert published(client)[HA_TOPIC] == "None"
+        assert published(client)[SOURCE_TOPIC] == ""
 
 
 class TestRegistration:
