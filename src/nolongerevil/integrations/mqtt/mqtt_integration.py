@@ -110,8 +110,6 @@ class MqttIntegration(BaseIntegration):
         self._weather_service = weather_service
         self._weather_task: asyncio.Task[None] | None = None
         self._outdoor_expiry_task: asyncio.Task[None] | None = None
-        # Whether the last outdoor temperature we published came from the local sensor
-        self._published_local_outdoor = False
         self._client: aiomqtt.Client | None = None
         self._active_client: aiomqtt.Client | None = None
         self._listener_task: asyncio.Task[None] | None = None
@@ -131,6 +129,10 @@ class MqttIntegration(BaseIntegration):
         self._outdoor_temperature_topic = self._sensor_topic("outdoorTemperatureTopic")
         self._outdoor_temperature_unit: str = self.get_config_value("outdoorTemperatureUnit", "C")
         self._outdoor_humidity_topic = self._sensor_topic("outdoorHumidityTopic")
+        # Whether the retained outdoor temperature may have come from the local
+        # sensor. With a sensor configured, assume so at startup: a reading
+        # retained before a restart must still be cleared if it isn't renewed.
+        self._published_local_outdoor = bool(self._outdoor_temperature_topic)
 
     def _sensor_topic(self, key: str) -> str | None:
         """Return a configured local sensor topic filter, or None if unset or unusable.
@@ -843,10 +845,13 @@ class MqttIntegration(BaseIntegration):
     async def _publish_outdoor_temperature(self, client: aiomqtt.Client) -> None:
         """Publish the outdoor temperature from the weather service for all devices.
 
-        Nothing is published while no location is known yet, unless the last
-        value published came from the local sensor and that reading is gone:
-        then it publishes "None" (unknown in Home Assistant), so the retained
-        reading doesn't stay on as if it were current.
+        Nothing is published while no location is known yet, unless the
+        retained value may have come from the local sensor (it was published
+        from it, or a sensor is configured and nothing has been published since
+        startup) and there is no current reading: then it publishes "None"
+        (unknown in Home Assistant), so the old reading doesn't stay on as if it
+        were current. A retained sensor reading arrives right after subscribing
+        and replaces it.
         """
         if not self._weather_service:
             return
@@ -863,9 +868,7 @@ class MqttIntegration(BaseIntegration):
             payload = "None"
         else:
             payload = str(temp_c)
-        self._published_local_outdoor = (
-            self._weather_service.get_local_outdoor_temperature_c() is not None
-        )
+        from_local = self._weather_service.get_local_outdoor_temperature_c() is not None
 
         for serial in self._state_service.get_all_serials():
             await client.publish(
@@ -873,6 +876,8 @@ class MqttIntegration(BaseIntegration):
                 payload,
                 retain=True,
             )
+        # Only once published: if a clear fails, the next refresh retries it.
+        self._published_local_outdoor = from_local
 
     async def _handle_outdoor_temperature(self, client: aiomqtt.Client, payload: str) -> None:
         """Take a reading from the local outdoor sensor topic.

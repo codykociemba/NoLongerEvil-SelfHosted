@@ -455,6 +455,51 @@ class TestFeedbackAndFailures:
         assert second.cancelled()
 
 
+class TestRetainedTemperatureCleanup:
+    async def test_cleared_after_restart_without_new_reading(self) -> None:
+        # A fresh integration (as after a restart) with a sensor configured, no
+        # reading yet and no location: the broker may still hold a retained
+        # local reading from before, so it is cleared.
+        integration = make_integration(make_weather_service())
+        client = AsyncMock()
+
+        await integration._publish_outdoor_temperature(client)
+
+        assert published(client)[HA_TOPIC] == "None"
+
+    async def test_not_cleared_without_a_sensor_configured(self) -> None:
+        integration = make_integration(make_weather_service(), topic=None)
+        client = AsyncMock()
+
+        await integration._publish_outdoor_temperature(client)
+
+        assert HA_TOPIC not in published(client)
+
+    async def test_cleared_only_once(self) -> None:
+        integration = make_integration(make_weather_service())
+        client = AsyncMock()
+        await integration._publish_outdoor_temperature(client)
+        client.publish.reset_mock()
+
+        await integration._publish_outdoor_temperature(client)
+
+        client.publish.assert_not_awaited()
+
+    async def test_failed_clear_is_retried(self) -> None:
+        integration = make_integration(make_weather_service())
+        await integration._handle_message(AsyncMock(), message(SENSOR_TOPIC, b"11.5"))
+        integration._weather_service.set_local_outdoor_temperature(None)  # type: ignore[union-attr]
+        failing = AsyncMock()
+        failing.publish.side_effect = aiomqtt.MqttError("disconnected")
+
+        with pytest.raises(aiomqtt.MqttError):
+            await integration._publish_outdoor_temperature(failing)
+        client = AsyncMock()
+        await integration._publish_outdoor_temperature(client)
+
+        assert published(client)[HA_TOPIC] == "None"
+
+
 class TestRegistration:
     @staticmethod
     def request(body: dict[str, Any]) -> MagicMock:
